@@ -246,6 +246,104 @@ enum CodeSymbolCodec {
         return code
     }
 
+    /// Given an already-verified DetectedCode, try to replace its visual matrix
+    /// with one sampled at the exact module-grid resolution from the source
+    /// image. Returns nil if the precise sampling or verification fails, keeping
+    /// the original code intact.
+    static func upgradedQRCode(from code: DetectedCode, sourceImage: CGImage, descriptor: CIQRCodeDescriptor) -> DetectedCode? {
+        guard code.format == "QR_CODE" else { return nil }
+        let version = descriptor.symbolVersion
+        let moduleCount = 21 + 4 * version
+        guard moduleCount >= 21, moduleCount <= 177 else { return nil }
+
+        let request = VNDetectBarcodesRequest()
+        request.symbologies = [.qr]
+        try? VNImageRequestHandler(cgImage: sourceImage, orientation: .up).perform([request])
+        guard let observation = (request.results ?? []).first(where: {
+            $0.payloadStringValue == code.payload
+        }) else { return nil }
+
+        let w = CGFloat(sourceImage.width)
+        let h = CGFloat(sourceImage.height)
+        let correction = CIFilter.perspectiveCorrection()
+        correction.inputImage = CIImage(cgImage: sourceImage)
+        correction.topLeft = CGPoint(x: observation.topLeft.x * w, y: observation.topLeft.y * h)
+        correction.topRight = CGPoint(x: observation.topRight.x * w, y: observation.topRight.y * h)
+        correction.bottomLeft = CGPoint(x: observation.bottomLeft.x * w, y: observation.bottomLeft.y * h)
+        correction.bottomRight = CGPoint(x: observation.bottomRight.x * w, y: observation.bottomRight.y * h)
+        guard let corrected = correction.outputImage else { return nil }
+
+        let extent = corrected.extent.integral
+        let cw = Int(extent.width)
+        let ch = Int(extent.height)
+        guard cw > 0, ch > 0, cw <= 4_000, ch <= 4_000 else { return nil }
+
+        var buf = Array(repeating: UInt8(255), count: cw * ch * 4)
+        CIContext(options: [.useSoftwareRenderer: true]).render(
+            corrected,
+            toBitmap: &buf,
+            rowBytes: cw * 4,
+            bounds: extent,
+            format: .RGBA8,
+            colorSpace: CGColorSpaceCreateDeviceRGB()
+        )
+
+        // Try quiet zones 4 and 0, prefer the one with higher Otsu variance
+        let cdw = Double(cw)
+        let cdh = Double(ch)
+        var bestMatrix: BinaryCodeMatrix?
+        var bestScore = -1.0
+
+        for quietModules in [4, 0] {
+            let totalSpan = moduleCount + quietModules * 2
+            guard totalSpan > 0, totalSpan <= cw, totalSpan <= ch else { continue }
+            var luminance = [Double](repeating: 0, count: moduleCount * moduleCount)
+            for row in 0..<moduleCount {
+                for col in 0..<moduleCount {
+                    let normX = Double(quietModules + col + 1) / Double(totalSpan + 1)
+                    let normY = Double(quietModules + row + 1) / Double(totalSpan + 1)
+                    let sx = max(0, min(cw - 1, Int(normX * cdw)))
+                    let sy = max(0, min(ch - 1, Int(normY * cdh)))
+                    let offset = (sy * cw + sx) * 4
+                    luminance[row * moduleCount + col] =
+                        0.299 * Double(buf[offset]) + 0.587 * Double(buf[offset + 1]) + 0.114 * Double(buf[offset + 2])
+                }
+            }
+            let threshold = otsuThreshold(luminance)
+            let bits = thresholdedValues(luminance).map { $0 ? "1" : "0" }.joined()
+            let matrix = BinaryCodeMatrix(bits: bits, width: moduleCount, height: moduleCount)
+            guard matrix.isValid else { continue }
+
+            // Score based on Otsu separability
+            var bgSum = 0.0, bgCount = 0, fgSum = 0.0, fgCount = 0
+            for v in luminance {
+                if v <= threshold { bgSum += v; bgCount += 1 }
+                else { fgSum += v; fgCount += 1 }
+            }
+            let score = bgCount > 0 && fgCount > 0
+                ? (fgSum / Double(fgCount) - bgSum / Double(bgCount))
+                : 0.0
+            if score > bestScore {
+                bestScore = score
+                bestMatrix = matrix
+            }
+        }
+
+        guard let bestMatrix, bestMatrix.isValid else { return nil }
+
+        let upgraded = DetectedCode(
+            payload: code.payload,
+            format: code.format,
+            codeType: code.codeType,
+            payloadEncoding: code.payloadEncoding,
+            visualMatrix: bestMatrix.bits,
+            visualWidth: bestMatrix.width,
+            visualHeight: bestMatrix.height
+        )
+        guard verifies(upgraded) else { return nil }
+        return upgraded
+    }
+
     static func verifies(_ code: DetectedCode, symbology: VNBarcodeSymbology? = nil) -> Bool {
         guard let bits = code.visualMatrix,
               let width = code.visualWidth ?? code.visualSize,
