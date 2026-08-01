@@ -57,7 +57,7 @@ TicketLifeline is designed to make that recovery path simple:
 - Responsive web vault with desktop navigation and a compact mobile menu, search, and add-pass flow.
 - Runtime-supported Vision symbologies on iOS, including QR/Micro QR, Aztec, Data Matrix, PDF417/MicroPDF417, Code 39/93/128 variants, EAN, UPC, ITF, Codabar, GS1 DataBar variants, and MSI Plessey.
 - Verified matrix preservation with explicit width/height, payload encoding, and safe rescan gating for unprovable legacy records.
-- Browser QR imports are accepted only after the photographed pattern and reconstructed symbol both verify; other browser-imported formats direct users to the iPhone rather than inventing bars.
+- Browser QR imports are accepted only after the photographed module grid and a rendered round trip both verify; other browser-imported formats direct users to the iPhone rather than inventing bars.
 - Search across titles, issuers, formats, payloads, links, and notes.
 - Native iOS camera scanning with an explicit camera permission description.
 - QR tree and barcode city visualizations powered by SwiftUI and Metal.

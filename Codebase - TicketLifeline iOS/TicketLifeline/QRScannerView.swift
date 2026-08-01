@@ -296,32 +296,18 @@ final class ScannerController: UIViewController, DataScannerViewControllerDelega
     }
 
     private func finalize(_ barcode: RecognizedItem.Barcode, using scanner: DataScannerViewController) async {
-        let primaryCode = await Task.detached(priority: .userInitiated, operation: {
-            CodeSymbolCodec.detectedCode(from: barcode.observation, sourceImage: nil)
-        }).value
-
-        // Try to upgrade the visual matrix by sampling from a captured photo.
-        // The barcodeDescriptor path can produce correct-payload but wrong-visual
-        // QR codes; the photo gives the actual module pattern from the scan.
-        if let primaryCode, primaryCode.format == "QR_CODE", primaryCode.visualMatrix != nil {
-            if let upgraded = await upgradeQRMatrix(barcode, primaryCode, using: scanner) {
-                finish(with: upgraded)
-                return
-            }
-        }
-
-        if let primaryCode {
-            finish(with: primaryCode)
-            return
-        }
-
         do {
             let photo = try await scanner.capturePhoto()
             guard let data = photo.jpegData(compressionQuality: 0.96) else { throw CodeImportError.invalidImage }
             let codes = try await CodeImageDecoder.detect(in: data)
             let expectedFormat = CodeSymbolCodec.normalizedFormat(for: barcode.observation.symbology)
             let expectedPayload = stablePayload(for: barcode)
-            guard let code = codes.first(where: { $0.format == expectedFormat && $0.payload == expectedPayload }) else {
+            let expectedEncoding = barcode.payloadStringValue?.isEmpty == false ? "utf8" : "base64"
+            guard let code = codes.first(where: {
+                $0.format == expectedFormat &&
+                    $0.payload == expectedPayload &&
+                    $0.payloadEncoding == expectedEncoding
+            }) else {
                 throw CodeImportError.verificationFailed
             }
             finish(with: code)
@@ -330,22 +316,6 @@ final class ScannerController: UIViewController, DataScannerViewControllerDelega
             isFinalizing = false
             guide.layer.borderColor = UIColor.white.withAlphaComponent(0.92).cgColor
             onError(CodeImportError.verificationFailed.localizedDescription)
-        }
-    }
-
-    private func upgradeQRMatrix(_ barcode: RecognizedItem.Barcode, _ code: DetectedCode, using scanner: DataScannerViewController) async -> DetectedCode? {
-        guard let descriptor = barcode.observation.barcodeDescriptor as? CIQRCodeDescriptor else { return nil }
-        do {
-            let photo = try await scanner.capturePhoto()
-            guard let data = photo.jpegData(compressionQuality: 0.96),
-                  let source = CGImageSourceCreateWithData(data as CFData, nil),
-                  let image = CGImageSourceCreateImageAtIndex(source, 0, nil)
-            else { return nil }
-            return await Task.detached(priority: .userInitiated, operation: {
-                CodeSymbolCodec.upgradedQRCode(from: code, sourceImage: image, descriptor: descriptor)
-            }).value
-        } catch {
-            return nil
         }
     }
 

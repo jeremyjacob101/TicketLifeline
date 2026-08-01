@@ -25,7 +25,7 @@ import {
   isHeicImage,
   normalizeLaunchUrl,
 } from "./utils";
-import { decodeBarcodeFromImage } from "./barcode";
+import { decodeBarcodeFromImage, generatedQrMatrix } from "./barcode";
 import { PassDetail } from "./PassDetail";
 import { useDeviceType } from "./useDeviceType";
 
@@ -170,6 +170,18 @@ export function VaultApp() {
       return;
     }
 
+    const generated =
+      draft.codeType === "qr" &&
+      draft.format === "QR_CODE" &&
+      draft.payloadEncoding === "utf8" &&
+      !draft.visualMatrix
+        ? generatedQrMatrix(draft.encodedValue)
+        : null;
+    const visualMatrix = draft.visualMatrix || generated?.matrix;
+    const visualSize = draft.visualSize ?? generated?.size;
+    const visualWidth = draft.visualWidth ?? generated?.size;
+    const visualHeight = draft.visualHeight ?? generated?.size;
+
     const id = await createPass({
       title: draft.title || "Untitled pass",
       issuer: draft.issuer || undefined,
@@ -178,10 +190,10 @@ export function VaultApp() {
       encodedValue: draft.encodedValue,
       payloadEncoding: draft.payloadEncoding === "utf8" ? undefined : draft.payloadEncoding,
       launchUrl: launchUrl || undefined,
-      visualMatrix: draft.visualMatrix || undefined,
-      visualSize: draft.visualSize,
-      visualWidth: draft.visualWidth,
-      visualHeight: draft.visualHeight,
+      visualMatrix,
+      visualSize,
+      visualWidth,
+      visualHeight,
       eventDate: draft.eventDate || undefined,
       notes: draft.notes || undefined,
       color: draft.color,
@@ -194,8 +206,10 @@ export function VaultApp() {
     setDecodeMessage(
       launchUrl
         ? "Saved the original payload, verified symbol, and website link."
-        : draft.visualMatrix
-          ? "Saved the original payload and verified symbol."
+        : visualMatrix
+          ? generated
+            ? "Saved the payload and the exact virtual QR generated for it."
+            : "Saved the original payload and verified symbol."
           : "Saved the metadata. Rescan the original before using it as a scannable symbol.",
     );
   }

@@ -22,7 +22,6 @@ type Block = {
 const canvasWidth = 360;
 const canvasHeight = 310;
 const quietModules = 4;
-const maxSceneSize = 53;
 const blockPalettes: Record<
   BlockType,
   { top: string; left: string; right: string; front: string }
@@ -192,20 +191,18 @@ function drawFlatColoredQr(context: CanvasRenderingContext2D, matrix: string, si
   const originX = (canvasWidth - squareSize) / 2;
   const originY = (canvasHeight - squareSize) / 2;
 
-  context.fillStyle = "#f8f6ef";
+  context.fillStyle = "#fff";
   context.fillRect(originX, originY, squareSize, squareSize);
 
   for (let row = -quietModules; row < size + quietModules; row++) {
     for (let col = -quietModules; col < size + quietModules; col++) {
-      const x = originX + (col + quietModules) * cell;
-      const y = originY + (row + quietModules) * cell;
+      const x0 = Math.floor(originX + (col + quietModules) * cell);
+      const y0 = Math.floor(originY + (row + quietModules) * cell);
+      const x1 = Math.floor(originX + (col + quietModules + 1) * cell);
+      const y1 = Math.floor(originY + (row + quietModules + 1) * cell);
       const dark = isDarkModule(matrix, size, col, row);
-      const fill = dark
-        ? getFlatModuleFill(col, row, size)
-        : getLightTileFill(col, row, 0);
-
-      context.fillStyle = fill;
-      context.fillRect(Math.floor(x), Math.floor(y), Math.ceil(cell), Math.ceil(cell));
+      context.fillStyle = dark ? "#000" : "#fff";
+      context.fillRect(x0, y0, Math.max(1, x1 - x0), Math.max(1, y1 - y0));
     }
   }
 }
@@ -225,7 +222,7 @@ function drawProjectedScene(
       const type = classifyGround(col, row, sceneMatrix.size, dark);
       const gridCol = col + quietModules;
       const gridRow = row + quietModules;
-      drawGroundCell(context, gridCol, gridRow, type, progress, metrics);
+      drawGroundCell(context, gridCol, gridRow, type, progress, metrics, sceneMatrix.size);
 
       const ornamentalBlossom =
         !dark && progress > 0.24 && shouldAddOrnamentalBlossom(col, row, sceneMatrix.size);
@@ -262,6 +259,7 @@ function drawGroundCell(
   type: GroundType,
   progress: number,
   metrics: ReturnType<typeof createProjectionMetrics>,
+  size: number,
 ) {
   const points = [
     projectPoint(col, row, 0, progress, metrics),
@@ -270,7 +268,7 @@ function drawGroundCell(
     projectPoint(col, row + 1, 0, progress, metrics),
   ];
 
-  context.fillStyle = getGroundFill(type, col, row, progress);
+  context.fillStyle = getGroundFill(type, col, row, progress, size);
   context.strokeStyle = `rgba(44, 58, 46, ${0.03 + progress * 0.1})`;
   context.lineWidth = 0.45;
   drawPolygon(context, points);
@@ -435,17 +433,18 @@ function getGroundFill(
   col: number,
   row: number,
   progress: number,
+  size: number,
 ) {
   if (type === "path") {
     return getLightTileFill(col, row, progress);
   }
   if (type === "trunk") {
-    return mixColor(getFlatModuleFill(col, row, 21), "#7a5639", progress);
+    return mixColor(getFlatModuleFill(col, row, size), "#7a5639", progress);
   }
   if (type === "petal") {
-    return mixColor(getFlatModuleFill(col, row, 21), blockPalettes.blossom.left, progress * 0.72);
+    return mixColor(getFlatModuleFill(col, row, size), blockPalettes.blossom.left, progress * 0.72);
   }
-  return mixColor(getFlatModuleFill(col, row, 21), "#4f873e", progress * 0.6);
+  return mixColor(getFlatModuleFill(col, row, size), "#4f873e", progress * 0.6);
 }
 
 function getLightTileFill(col: number, row: number, progress: number) {
@@ -532,37 +531,11 @@ function drawPolygon(context: CanvasRenderingContext2D, points: Point[]) {
 }
 
 function createSceneMatrix(matrix: string, size: number): SceneMatrix {
-  if (size <= maxSceneSize) {
-    return { matrix, size };
-  }
-
-  let value = "";
-  const scale = size / maxSceneSize;
-
-  for (let row = 0; row < maxSceneSize; row++) {
-    const startRow = Math.floor(row * scale);
-    const endRow = Math.max(startRow + 1, Math.floor((row + 1) * scale));
-
-    for (let col = 0; col < maxSceneSize; col++) {
-      const startCol = Math.floor(col * scale);
-      const endCol = Math.max(startCol + 1, Math.floor((col + 1) * scale));
-      let dark = 0;
-      let total = 0;
-
-      for (let sourceRow = startRow; sourceRow < Math.min(size, endRow); sourceRow++) {
-        for (let sourceCol = startCol; sourceCol < Math.min(size, endCol); sourceCol++) {
-          total++;
-          if (matrix[sourceRow * size + sourceCol] === "1") {
-            dark++;
-          }
-        }
-      }
-
-      value += dark / Math.max(1, total) > 0.44 ? "1" : "0";
-    }
-  }
-
-  return { matrix: value, size: maxSceneSize };
+  // Every tree cell corresponds to one stored QR module. Downsampling large
+  // versions made the artwork visually attractive but silently changed the
+  // code it represented (especially versions 10-40). Keep the original grid
+  // for all 40 QR versions; the projection scales the complete grid to fit.
+  return { matrix, size };
 }
 
 function isDarkModule(matrix: string, size: number, col: number, row: number) {

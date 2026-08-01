@@ -229,8 +229,31 @@ enum CodeSymbolCodec {
         guard let identity = payloadIdentity(for: observation) else { return nil }
         let format = normalizedFormat(for: observation.symbology)
 
-        let matrix = observation.barcodeDescriptor.flatMap(matrix(from:))
-            ?? sourceImage.flatMap { sampledMatrix(from: $0, observation: observation) }
+        // A descriptor is excellent for decoding a value, but it is allowed to
+        // reconstruct a symbol.  That loses choices such as QR mask and error
+        // correction level, so it is not a visual copy of the scanned code.
+        // When we have the pixels, preserve those first for QR and 1-D codes.
+        let descriptor = observation.barcodeDescriptor
+        let matrix: BinaryCodeMatrix?
+        if observation.symbology == .qr, let sourceImage {
+            // A QR payload is not a visual identity. The same bytes can be
+            // encoded with another version, mask, or correction level. Once
+            // pixels are available, never replace an unsuccessful sample with
+            // a newly generated descriptor symbol: that would save a valid
+            // QR for the right URL, but not the QR the user supplied.
+            guard let qrDescriptor = descriptor as? CIQRCodeDescriptor else { return nil }
+            matrix = sampledQRCode(
+                from: sourceImage,
+                observation: observation,
+                descriptor: qrDescriptor
+            )
+        } else if isLinear(observation.symbology), let sourceImage {
+            matrix = sampledMatrix(from: sourceImage, observation: observation)
+                ?? descriptor.flatMap(matrix(from:))
+        } else {
+            matrix = descriptor.flatMap(matrix(from:))
+                ?? sourceImage.flatMap { sampledMatrix(from: $0, observation: observation) }
+        }
         guard let matrix, matrix.isValid else { return nil }
 
         let code = DetectedCode(
@@ -252,9 +275,6 @@ enum CodeSymbolCodec {
     /// the original code intact.
     static func upgradedQRCode(from code: DetectedCode, sourceImage: CGImage, descriptor: CIQRCodeDescriptor) -> DetectedCode? {
         guard code.format == "QR_CODE" else { return nil }
-        let version = descriptor.symbolVersion
-        let moduleCount = 21 + 4 * version
-        guard moduleCount >= 21, moduleCount <= 177 else { return nil }
 
         let request = VNDetectBarcodesRequest()
         request.symbologies = [.qr]
@@ -263,73 +283,11 @@ enum CodeSymbolCodec {
             $0.payloadStringValue == code.payload
         }) else { return nil }
 
-        let w = CGFloat(sourceImage.width)
-        let h = CGFloat(sourceImage.height)
-        let correction = CIFilter.perspectiveCorrection()
-        correction.inputImage = CIImage(cgImage: sourceImage)
-        correction.topLeft = CGPoint(x: observation.topLeft.x * w, y: observation.topLeft.y * h)
-        correction.topRight = CGPoint(x: observation.topRight.x * w, y: observation.topRight.y * h)
-        correction.bottomLeft = CGPoint(x: observation.bottomLeft.x * w, y: observation.bottomLeft.y * h)
-        correction.bottomRight = CGPoint(x: observation.bottomRight.x * w, y: observation.bottomRight.y * h)
-        guard let corrected = correction.outputImage else { return nil }
-
-        let extent = corrected.extent.integral
-        let cw = Int(extent.width)
-        let ch = Int(extent.height)
-        guard cw > 0, ch > 0, cw <= 4_000, ch <= 4_000 else { return nil }
-
-        var buf = Array(repeating: UInt8(255), count: cw * ch * 4)
-        CIContext(options: [.useSoftwareRenderer: true]).render(
-            corrected,
-            toBitmap: &buf,
-            rowBytes: cw * 4,
-            bounds: extent,
-            format: .RGBA8,
-            colorSpace: CGColorSpaceCreateDeviceRGB()
-        )
-
-        // Try quiet zones 4 and 0, prefer the one with higher Otsu variance
-        let cdw = Double(cw)
-        let cdh = Double(ch)
-        var bestMatrix: BinaryCodeMatrix?
-        var bestScore = -1.0
-
-        for quietModules in [4, 0] {
-            let totalSpan = moduleCount + quietModules * 2
-            guard totalSpan > 0, totalSpan <= cw, totalSpan <= ch else { continue }
-            var luminance = [Double](repeating: 0, count: moduleCount * moduleCount)
-            for row in 0..<moduleCount {
-                for col in 0..<moduleCount {
-                    let normX = Double(quietModules + col + 1) / Double(totalSpan + 1)
-                    let normY = Double(quietModules + row + 1) / Double(totalSpan + 1)
-                    let sx = max(0, min(cw - 1, Int(normX * cdw)))
-                    let sy = max(0, min(ch - 1, Int(normY * cdh)))
-                    let offset = (sy * cw + sx) * 4
-                    luminance[row * moduleCount + col] =
-                        0.299 * Double(buf[offset]) + 0.587 * Double(buf[offset + 1]) + 0.114 * Double(buf[offset + 2])
-                }
-            }
-            let threshold = otsuThreshold(luminance)
-            let bits = thresholdedValues(luminance).map { $0 ? "1" : "0" }.joined()
-            let matrix = BinaryCodeMatrix(bits: bits, width: moduleCount, height: moduleCount)
-            guard matrix.isValid else { continue }
-
-            // Score based on Otsu separability
-            var bgSum = 0.0, bgCount = 0, fgSum = 0.0, fgCount = 0
-            for v in luminance {
-                if v <= threshold { bgSum += v; bgCount += 1 }
-                else { fgSum += v; fgCount += 1 }
-            }
-            let score = bgCount > 0 && fgCount > 0
-                ? (fgSum / Double(fgCount) - bgSum / Double(bgCount))
-                : 0.0
-            if score > bestScore {
-                bestScore = score
-                bestMatrix = matrix
-            }
-        }
-
-        guard let bestMatrix, bestMatrix.isValid else { return nil }
+        guard let bestMatrix = sampledQRCode(
+            from: sourceImage,
+            observation: observation,
+            descriptor: descriptor
+        ) else { return nil }
 
         let upgraded = DetectedCode(
             payload: code.payload,
@@ -552,6 +510,140 @@ enum CodeSymbolCodec {
         return sampledMatrix(from: corrected, linear: isLinear(observation.symbology))
     }
 
+    /// Samples one value per real QR module.  A QR descriptor tells us the
+    /// version (and therefore the grid size), while the photo supplies the
+    /// actual mask/error-correction pattern that must be retained visually.
+    private static func sampledQRCode(
+        from image: CGImage,
+        observation: VNBarcodeObservation,
+        descriptor: CIQRCodeDescriptor
+    ) -> BinaryCodeMatrix? {
+        let side = 21 + 4 * descriptor.symbolVersion
+        guard (21...177).contains(side) else { return nil }
+
+        let width = CGFloat(image.width)
+        let height = CGFloat(image.height)
+        let correction = CIFilter.perspectiveCorrection()
+        correction.inputImage = CIImage(cgImage: image)
+        correction.topLeft = CGPoint(x: observation.topLeft.x * width, y: observation.topLeft.y * height)
+        correction.topRight = CGPoint(x: observation.topRight.x * width, y: observation.topRight.y * height)
+        correction.bottomLeft = CGPoint(x: observation.bottomLeft.x * width, y: observation.bottomLeft.y * height)
+        correction.bottomRight = CGPoint(x: observation.bottomRight.x * width, y: observation.bottomRight.y * height)
+        guard let corrected = correction.outputImage else { return nil }
+
+        let extent = corrected.extent.integral
+        let pixelWidth = Int(extent.width)
+        let pixelHeight = Int(extent.height)
+        guard pixelWidth >= side, pixelHeight >= side,
+              pixelWidth <= 4_000, pixelHeight <= 4_000 else { return nil }
+
+        var pixels = Array(repeating: UInt8(255), count: pixelWidth * pixelHeight * 4)
+        CIContext(options: [.useSoftwareRenderer: true]).render(
+            corrected,
+            toBitmap: &pixels,
+            rowBytes: pixelWidth * 4,
+            bounds: extent,
+            format: .RGBA8,
+            colorSpace: CGColorSpaceCreateDeviceRGB()
+        )
+
+        var best: (matrix: BinaryCodeMatrix, score: Double)?
+        // Vision normally gives the symbol boundary (zero quiet modules), but
+        // screenshots/camera frames can include a partial quiet zone.  Trying
+        // the bounded range avoids guessing; QR finder/timing patterns choose
+        // the geometrically correct grid rather than mere image contrast.
+        for quiet in 0...8 {
+            let span = side + quiet * 2
+            guard span <= pixelWidth, span <= pixelHeight else { continue }
+            let modulePixels = min(Double(pixelWidth), Double(pixelHeight)) / Double(span)
+            guard modulePixels >= 1 else { continue }
+
+            var luminance = [Double](repeating: 255, count: side * side)
+            for row in 0..<side {
+                for column in 0..<side {
+                    let centerX = (Double(quiet + column) + 0.5) / Double(span) * Double(pixelWidth - 1)
+                    let centerY = (Double(quiet + row) + 0.5) / Double(span) * Double(pixelHeight - 1)
+                    // Averaging a small center patch rejects JPEG ringing but
+                    // never crosses into an adjacent module.
+                    let radius = max(0, Int((modulePixels * 0.16).rounded(.down)))
+                    var total = 0.0
+                    var count = 0
+                    for y in max(0, Int(centerY) - radius)...min(pixelHeight - 1, Int(centerY) + radius) {
+                        for x in max(0, Int(centerX) - radius)...min(pixelWidth - 1, Int(centerX) + radius) {
+                            let offset = (y * pixelWidth + x) * 4
+                            total += 0.299 * Double(pixels[offset]) + 0.587 * Double(pixels[offset + 1]) + 0.114 * Double(pixels[offset + 2])
+                            count += 1
+                        }
+                    }
+                    luminance[row * side + column] = total / Double(count)
+                }
+            }
+
+            let threshold = otsuThreshold(luminance)
+            let dark = luminance.filter { $0 <= threshold }
+            let light = luminance.filter { $0 > threshold }
+            let contrast = dark.isEmpty || light.isEmpty ? 0 :
+                light.reduce(0, +) / Double(light.count) - dark.reduce(0, +) / Double(dark.count)
+            let bits = thresholdedValues(luminance).map { $0 ? "1" : "0" }.joined()
+            let sampled = BinaryCodeMatrix(bits: bits, width: side, height: side)
+            for matrix in qrOrientations(sampled) {
+                let structure = qrStructureScore(matrix)
+                guard structure >= 0.97 else { continue }
+                let score = structure * 1_000 + contrast
+                if best == nil || score > best!.score { best = (matrix, score) }
+            }
+        }
+        return best?.matrix
+    }
+
+    private static func qrOrientations(_ matrix: BinaryCodeMatrix) -> [BinaryCodeMatrix] {
+        guard matrix.isValid, matrix.width == matrix.height else { return [matrix] }
+        var orientations = [matrix]
+        for _ in 1..<4 {
+            guard let previous = orientations.last else { break }
+            let side = previous.width
+            var bits = Array(repeating: UInt8(48), count: side * side)
+            let source = Array(previous.bits.utf8)
+            for row in 0..<side {
+                for column in 0..<side {
+                    bits[row * side + column] = source[(side - 1 - column) * side + row]
+                }
+            }
+            orientations.append(BinaryCodeMatrix(bits: String(decoding: bits, as: UTF8.self), width: side, height: side))
+        }
+        return orientations
+    }
+
+    /// The fixed QR finder and timing modules make a strong alignment check.
+    /// A result that only decodes is insufficient: error correction can decode
+    /// an incorrectly sampled grid to the same payload.
+    private static func qrStructureScore(_ matrix: BinaryCodeMatrix) -> Double {
+        guard matrix.isValid, matrix.width == matrix.height, matrix.width >= 21 else { return 0 }
+        let side = matrix.width
+        let cells = Array(matrix.bits.utf8)
+        func dark(_ row: Int, _ column: Int) -> Bool { cells[row * side + column] == 49 }
+        var expected = 0
+        var matching = 0
+        func check(_ row: Int, _ column: Int, _ value: Bool) {
+            expected += 1
+            if dark(row, column) == value { matching += 1 }
+        }
+        for origin in [(0, 0), (0, side - 7), (side - 7, 0)] {
+            for row in 0..<7 {
+                for column in 0..<7 {
+                    let value = row == 0 || row == 6 || column == 0 || column == 6 ||
+                        (2...4).contains(row) && (2...4).contains(column)
+                    check(origin.0 + row, origin.1 + column, value)
+                }
+            }
+        }
+        for index in 8..<(side - 8) {
+            check(6, index, index.isMultiple(of: 2))
+            check(index, 6, index.isMultiple(of: 2))
+        }
+        return expected == 0 ? 0 : Double(matching) / Double(expected)
+    }
+
     private static func sampledMatrix(from image: CIImage, linear: Bool) -> BinaryCodeMatrix? {
         let extent = image.extent.integral
         let sourceWidth = Int(extent.width)
@@ -612,10 +704,28 @@ enum CodeSymbolCodec {
             while index < cropped.count && cropped[index] == dark { index += 1 }
             runs.append((dark, index - start))
         }
-        let sortedLengths = runs.map(\.length).sorted()
-        guard !sortedLengths.isEmpty else { return nil }
-        let narrowSample = Array(sortedLengths.prefix(max(1, sortedLengths.count / 3)))
-        let module = max(1.0, Double(narrowSample.reduce(0, +)) / Double(narrowSample.count))
+        let lengths = runs.map(\.length)
+        guard !lengths.isEmpty else { return nil }
+        // Infer the narrow module by finding the unit that best divides every
+        // observed run. Averaging the shortest third incorrectly widens codes
+        // where the smallest run is uncommon (a common barcode layout).
+        var bestModule = 1.0
+        var bestError = Double.infinity
+        for length in lengths {
+            for units in 1...8 {
+                let candidate = Double(length) / Double(units)
+                guard candidate >= 1 else { continue }
+                let error = lengths.reduce(0.0) { partial, run in
+                    let nearest = max(1, min(24, Int((Double(run) / candidate).rounded())))
+                    return partial + pow(Double(run) - Double(nearest) * candidate, 2)
+                }
+                if error < bestError {
+                    bestError = error
+                    bestModule = candidate
+                }
+            }
+        }
+        let module = bestModule
         var bits = String()
         for run in runs {
             let count = max(1, min(24, Int((Double(run.length) / module).rounded())))

@@ -93,7 +93,10 @@ struct CodeSymbolView: View {
             if supplied.visualMatrix != nil {
                 return !requiresVerification || CodeSymbolCodec.verifies(supplied) ? supplied : nil
             }
-            guard data.payloadEncoding == "utf8" else { return nil }
+            // A saved record without a captured matrix cannot be proven to be
+            // the physical symbol the user supplied. Only ephemeral/manual
+            // previews may fall back to generating a new QR from its payload.
+            guard !requiresVerification, data.payloadEncoding == "utf8" else { return nil }
             return CodeSymbolCodec.legacyRegeneratedCode(payload: data.payload, format: data.format)
         }.value
 

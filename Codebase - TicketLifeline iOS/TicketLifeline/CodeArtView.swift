@@ -25,15 +25,8 @@ private struct QRModuleMatrix {
            sourceWidth == sourceHeight,
            sourceWidth > 0,
            encoded.count == sourceWidth * sourceHeight {
-            let sourceSide = sourceWidth
-            let source = encoded.map { $0 == "1" }
-            let displaySide = min(sourceSide, 41)
-            side = displaySide
-            values = (0..<(displaySide * displaySide)).map { index in
-                let row = index / displaySide
-                let column = index % displaySide
-                return source[(row * sourceSide / displaySide) * sourceSide + (column * sourceSide / displaySide)]
-            }
+            side = sourceWidth
+            values = encoded.map { $0 == "1" }
         } else {
             side = 29
             values = Self.fallback(payload: code.payload, side: side)

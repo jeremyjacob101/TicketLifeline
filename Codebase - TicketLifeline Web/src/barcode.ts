@@ -255,78 +255,99 @@ function sampleDetectedQrMatrix(
   };
 }
 
-function scoreMatrix(expected: string, sampled: string, confidence: number) {
-  const length = Math.min(expected.length, sampled.length);
-  let matches = 0;
-  for (let index = 0; index < length; index++) {
-    if (expected[index] === sampled[index]) {
-      matches++;
-    }
-  }
-  return (matches / length) * confidence;
-}
+function qrStructureScore(matrix: string, size: number) {
+  if (matrix.length !== size * size || size < 21) return 0;
+  let expected = 0;
+  let matching = 0;
+  const check = (row: number, column: number, value: boolean) => {
+    expected++;
+    if ((matrix[row * size + column] === "1") === value) matching++;
+  };
 
-function createQrCandidates(payload: string) {
-  const levels = ["L", "M", "Q", "H"] as const;
-  const candidates = new Map<string, MatrixMatch>();
-
-  for (const errorCorrectionLevel of levels) {
-    let baseVersion: number | null = null;
-    try {
-      baseVersion = QRCode.create(payload, { errorCorrectionLevel }).version;
-    } catch {
-      continue;
-    }
-
-    for (let version = baseVersion; version <= Math.min(40, baseVersion + 8); version++) {
-      for (const maskPattern of [0, 1, 2, 3, 4, 5, 6, 7] as const) {
-        try {
-          const qr = QRCode.create(payload, {
-            errorCorrectionLevel,
-            maskPattern,
-            version,
-          });
-          const matrix = matrixToString(qr.modules.data);
-          candidates.set(`${qr.modules.size}:${matrix}`, {
-            matrix,
-            size: qr.modules.size,
-            score: 0,
-          });
-        } catch {
-          // Some version/error-correction combinations cannot fit the payload.
-        }
+  for (const [originRow, originColumn] of [
+    [0, 0],
+    [0, size - 7],
+    [size - 7, 0],
+  ]) {
+    for (let row = 0; row < 7; row++) {
+      for (let column = 0; column < 7; column++) {
+        const value =
+          row === 0 || row === 6 || column === 0 || column === 6 ||
+          (row >= 2 && row <= 4 && column >= 2 && column <= 4);
+        check(originRow + row, originColumn + column, value);
       }
     }
   }
 
-  return Array.from(candidates.values());
+  for (let index = 8; index < size - 8; index++) {
+    check(6, index, index % 2 === 0);
+    check(index, 6, index % 2 === 0);
+  }
+  return expected ? matching / expected : 0;
+}
+
+function rotateQrMatrix(matrix: string, size: number) {
+  let rotated = "";
+  rotated = Array.from({ length: size * size }, (_, index) => {
+    const row = Math.floor(index / size);
+    const column = index % size;
+    return matrix[(size - 1 - column) * size + row];
+  }).join("");
+  return rotated;
+}
+
+function qrOrientations(matrix: string, size: number) {
+  const orientations = [matrix];
+  for (let turn = 1; turn < 4; turn++) {
+    orientations.push(rotateQrMatrix(orientations[turn - 1], size));
+  }
+  return orientations;
+}
+
+function quadrilateralSideLength(result: BarcodeDetectionResult) {
+  const corners = getOrderedQrCorners(result);
+  const horizontal = Math.hypot(
+    corners.topRight.x - corners.topLeft.x,
+    corners.topRight.y - corners.topLeft.y,
+  );
+  const vertical = Math.hypot(
+    corners.bottomLeft.x - corners.topLeft.x,
+    corners.bottomLeft.y - corners.topLeft.y,
+  );
+  return (horizontal + vertical) / 2;
 }
 
 function findMatchingQrMatrix(
   source: DetectionSource,
   result: BarcodeDetectionResult,
-  payload: string,
 ): MatrixMatch | null {
-  const candidates = createQrCandidates(payload);
-  if (!candidates.length) {
-    return null;
-  }
-
   const imageData = sourceToImageData(source);
-  const sampledBySize = new Map<string, { matrix: string; confidence: number }>();
+  const sourceSide = quadrilateralSideLength(result);
   let best: MatrixMatch | null = null;
 
-  for (const candidate of candidates) {
-    for (const sourceQuietModules of [0, 4]) {
-      const cacheKey = `${candidate.size}:${sourceQuietModules}`;
-      let sampled = sampledBySize.get(cacheKey);
-      if (!sampled) {
-        sampled = sampleDetectedQrMatrix(imageData, result, candidate.size, sourceQuietModules);
-        sampledBySize.set(cacheKey, sampled);
-      }
-      const score = scoreMatrix(candidate.matrix, sampled.matrix, sampled.confidence);
-      if (!best || score > best.score) {
-        best = { ...candidate, score };
+  // A QR version is defined by its module side: 21 + 4 * (version - 1).
+  // Sample the photographed grid directly for every version instead of
+  // regenerating candidates from rawValue. Regeneration loses byte-mode/ECI
+  // details and can never prove that the stored bits came from this symbol.
+  for (let version = 1; version <= 40; version++) {
+    const size = 17 + version * 4;
+    for (let sourceQuietModules = 0; sourceQuietModules <= 8; sourceQuietModules++) {
+      const modulePixels = sourceSide / (size + sourceQuietModules * 2);
+      if (modulePixels < 1.5) continue;
+
+      const sampled = sampleDetectedQrMatrix(imageData, result, size, sourceQuietModules);
+      for (const matrix of qrOrientations(sampled.matrix, size)) {
+        const structure = qrStructureScore(matrix, size);
+        if (structure < 0.985) continue;
+
+        // Keep the score in the same 0...1 range used by the caller. A strong
+        // fixed-pattern match plus clear dark/light module centers is required;
+        // a payload round trip below is an additional guard, not a substitute
+        // for preserving the photographed matrix.
+        const score = structure * sampled.confidence;
+        if (!best || score > best.score) {
+          best = { matrix, size, score };
+        }
       }
     }
   }
@@ -412,7 +433,7 @@ export async function decodeBarcodeFromImage(file: File): Promise<{
   const format = result.format.toUpperCase();
   const matrixMatch =
     result.format === "qr_code"
-      ? findMatchingQrMatrix(source, result, result.rawValue)
+      ? findMatchingQrMatrix(source, result)
       : null;
 
   const matrixMatchesPhoto = !!matrixMatch && matrixMatch.score >= 0.72;
@@ -437,4 +458,20 @@ export async function decodeBarcodeFromImage(file: File): Promise<{
     visualMatrix: matrixMatch.matrix,
     visualSize: matrixMatch.size,
   };
+}
+
+export function generatedQrMatrix(payload: string): MatrixMatch | null {
+  try {
+    // Manual entry has no source image to preserve. This deterministic symbol
+    // is therefore the exact virtual QR that TicketLifeline creates for the
+    // supplied UTF-8 payload; imported/scanned symbols never use this path.
+    const qr = QRCode.create(payload, { errorCorrectionLevel: "M" });
+    return {
+      matrix: matrixToString(qr.modules.data),
+      size: qr.modules.size,
+      score: 1,
+    };
+  } catch {
+    return null;
+  }
 }
