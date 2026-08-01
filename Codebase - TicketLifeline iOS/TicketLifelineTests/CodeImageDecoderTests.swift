@@ -390,6 +390,43 @@ final class CodeImageDecoderTests: XCTestCase {
         XCTAssertNil(pass.payloadEncoding)
     }
 
+    func testDetectedCodeIdentityKeepsSamePayloadDifferentSymbolsDistinct() {
+        let first = DetectedCode(
+            payload: qrPayload,
+            format: "QR_CODE",
+            codeType: "qr",
+            visualMatrix: String(repeating: "0", count: 21 * 21),
+            visualWidth: 21,
+            visualHeight: 21
+        )
+        let second = DetectedCode(
+            payload: qrPayload,
+            format: "QR_CODE",
+            codeType: "qr",
+            visualMatrix: String(repeating: "1", count: 21 * 21),
+            visualWidth: 21,
+            visualHeight: 21
+        )
+
+        XCTAssertNotEqual(first.id, second.id)
+    }
+
+    func testCreatePassPreservesUnicodePayloadExactly() {
+        let payload = "שלום — ticket 🔒 https://example.com/כרטיס?seat=א1"
+        let code = DetectedCode(
+            payload: payload,
+            format: "QR_CODE",
+            codeType: "qr",
+            visualMatrix: String(repeating: "0", count: 21 * 21),
+            visualWidth: 21,
+            visualHeight: 21
+        )
+
+        let pass = CreatePass(code: code, title: "Exact payload")
+        XCTAssertEqual(pass.encodedValue, payload)
+        XCTAssertEqual(pass.launchUrl, "https://example.com/כרטיס?seat=א1")
+    }
+
     func testSafeLegacyRegeneration() throws {
         try requireVision()
         let qr = try XCTUnwrap(CodeSymbolCodec.legacyRegeneratedCode(payload: qrPayload, format: "QR_CODE"))

@@ -31,7 +31,12 @@ struct DetectedCode: Identifiable, Hashable, Sendable {
         self.visualHeight = visualHeight
     }
 
-    var id: String { "\(format):\(payloadEncoding):\(payload)" }
+    // Two symbols can carry the same payload while using different masks,
+    // versions, error correction, or physical layouts. Keep them distinct so
+    // a photo containing both is not silently deduplicated by payload alone.
+    var id: String {
+        "\(format):\(payloadEncoding):\(payload):\(visualWidth ?? 0)x\(visualHeight ?? 0):\(visualMatrix ?? "")"
+    }
     var isBarcode: Bool { codeType == "barcode" }
     var visualSize: Int? {
         guard format == "QR_CODE",
@@ -59,6 +64,11 @@ enum LaunchURLExtractor {
 
     static func extract(from payload: String, encoding: String = "utf8") -> String? {
         guard encoding == "utf8" else { return nil }
+        let rawTrimmed = payload.trimmingCharacters(in: .whitespacesAndNewlines)
+        if rawTrimmed.rangeOfCharacter(from: .whitespacesAndNewlines) == nil,
+           let direct = normalizedHTTPURL(rawTrimmed) {
+            return direct
+        }
         let trimmed = clean(payload)
         if trimmed.rangeOfCharacter(from: .whitespacesAndNewlines) == nil,
            let direct = normalizedHTTPURL(trimmed) { return direct }
@@ -89,8 +99,11 @@ enum LaunchURLExtractor {
               let scheme = components.scheme?.lowercased(),
               ["http", "https"].contains(scheme),
               components.host?.isEmpty == false,
-              let url = components.url else { return nil }
-        return url.absoluteString
+              components.url != nil else { return nil }
+        // Validate with URLComponents, but keep the exact source spelling in
+        // the auxiliary link field. The encodedValue remains the primary
+        // payload and is never normalized.
+        return value
     }
 }
 
@@ -248,8 +261,22 @@ enum CodeSymbolCodec {
                 descriptor: qrDescriptor
             )
         } else if isLinear(observation.symbology), let sourceImage {
+            // A live/photo-backed code must come from the source pixels. The
+            // descriptor remains available for descriptor-only callers, but
+            // it must not silently replace an unreadable physical barcode.
             matrix = sampledMatrix(from: sourceImage, observation: observation)
-                ?? descriptor.flatMap(matrix(from:))
+        } else if let sourceImage,
+                  let descriptor,
+                  let reference = CodeSymbolCodec.matrix(from: descriptor) {
+            // Core Image descriptors expose the exact logical dimensions and
+            // format metadata for Aztec, Data Matrix, PDF417, and Micro QR.
+            // Use that only to size/orient a pixel sample; persist the bits
+            // recovered from the supplied image itself.
+            matrix = sampledGrid(
+                from: sourceImage,
+                observation: observation,
+                reference: reference
+            )
         } else {
             matrix = descriptor.flatMap(matrix(from:))
                 ?? sourceImage.flatMap { sampledMatrix(from: $0, observation: observation) }
@@ -450,12 +477,18 @@ enum CodeSymbolCodec {
         ![.qr, .microQR, .aztec, .dataMatrix, .pdf417, .microPDF417].contains(symbology)
     }
 
-    private static func payloadIdentity(for observation: VNBarcodeObservation) -> (value: String, encoding: String)? {
+    static func payloadIdentity(for observation: VNBarcodeObservation) -> (value: String, encoding: String)? {
+        if let data = observation.payloadData, !data.isEmpty {
+            // Prefer the scanner's original bytes. A non-UTF-8 code must be
+            // persisted as Base64 rather than losing or replacing bytes while
+            // converting it to a display string.
+            if let string = String(data: data, encoding: .utf8) {
+                return (string, "utf8")
+            }
+            return (data.base64EncodedString(), "base64")
+        }
         if let string = observation.payloadStringValue, !string.isEmpty {
             return (string, "utf8")
-        }
-        if let data = observation.payloadData, !data.isEmpty {
-            return (data.base64EncodedString(), "base64")
         }
         return nil
     }
@@ -464,7 +497,8 @@ enum CodeSymbolCodec {
         if code.payloadEncoding == "base64" {
             return observation.payloadData?.base64EncodedString() == code.payload
         }
-        return observation.payloadStringValue == code.payload
+        return observation.payloadStringValue == code.payload ||
+            observation.payloadData == Data(code.payload.utf8)
     }
 
     private static func matrix(from descriptor: CIBarcodeDescriptor) -> BinaryCodeMatrix? {
@@ -508,6 +542,136 @@ enum CodeSymbolCodec {
         correction.bottomRight = CGPoint(x: observation.bottomRight.x * width, y: observation.bottomRight.y * height)
         guard let corrected = correction.outputImage else { return nil }
         return sampledMatrix(from: corrected, linear: isLinear(observation.symbology))
+    }
+
+    /// Samples a non-QR 2-D symbol at the exact dimensions supplied by its
+    /// descriptor. The descriptor is used as a geometry/orientation reference;
+    /// the returned matrix is thresholded from the photographed pixels. If the
+    /// pixels cannot agree with the descriptor's fixed structure, reject the
+    /// import instead of saving a reconstructed symbol.
+    private static func sampledGrid(
+        from image: CGImage,
+        observation: VNBarcodeObservation,
+        reference: BinaryCodeMatrix
+    ) -> BinaryCodeMatrix? {
+        guard reference.isValid, reference.width > 1, reference.height > 1 else { return nil }
+
+        let source = CIImage(cgImage: image)
+        let width = CGFloat(image.width)
+        let height = CGFloat(image.height)
+        let correction = CIFilter.perspectiveCorrection()
+        correction.inputImage = source
+        correction.topLeft = CGPoint(x: observation.topLeft.x * width, y: observation.topLeft.y * height)
+        correction.topRight = CGPoint(x: observation.topRight.x * width, y: observation.topRight.y * height)
+        correction.bottomLeft = CGPoint(x: observation.bottomLeft.x * width, y: observation.bottomLeft.y * height)
+        correction.bottomRight = CGPoint(x: observation.bottomRight.x * width, y: observation.bottomRight.y * height)
+        guard let corrected = correction.outputImage else { return nil }
+
+        let extent = corrected.extent.integral
+        let pixelWidth = Int(extent.width)
+        let pixelHeight = Int(extent.height)
+        guard pixelWidth >= reference.width, pixelHeight >= reference.height,
+              pixelWidth <= 4_000, pixelHeight <= 4_000 else { return nil }
+
+        var pixels = Array(repeating: UInt8(255), count: pixelWidth * pixelHeight * 4)
+        CIContext(options: [.useSoftwareRenderer: true]).render(
+            corrected,
+            toBitmap: &pixels,
+            rowBytes: pixelWidth * 4,
+            bounds: extent,
+            format: .RGBA8,
+            colorSpace: CGColorSpaceCreateDeviceRGB()
+        )
+
+        var best: (matrix: BinaryCodeMatrix, score: Double)?
+        // Vision's descriptor dimensions describe the symbol in its canonical
+        // orientation. A rectangular symbol can arrive rotated in the source
+        // image, so sample both dimension orders and let the descriptor match
+        // choose the orientation. This keeps the stored matrix source-backed
+        // without reconstructing or transposing its content heuristically.
+        let sampleDimensions: [(width: Int, height: Int)] = reference.width == reference.height
+            ? [(reference.width, reference.height)]
+            : [(reference.width, reference.height), (reference.height, reference.width)]
+        for dimensions in sampleDimensions {
+            for quiet in 0...8 {
+                let sourceWidth = dimensions.width + quiet * 2
+                let sourceHeight = dimensions.height + quiet * 2
+                guard sourceWidth <= pixelWidth, sourceHeight <= pixelHeight else { continue }
+                let modulePixels = min(
+                    Double(pixelWidth) / Double(sourceWidth),
+                    Double(pixelHeight) / Double(sourceHeight)
+                )
+                guard modulePixels >= 1 else { continue }
+
+                var luminance = [Double](repeating: 255, count: dimensions.width * dimensions.height)
+                for row in 0..<dimensions.height {
+                    for column in 0..<dimensions.width {
+                        let centerX = (Double(quiet + column) + 0.5) / Double(sourceWidth) * Double(pixelWidth - 1)
+                        let centerY = (Double(quiet + row) + 0.5) / Double(sourceHeight) * Double(pixelHeight - 1)
+                        let radius = max(0, Int((modulePixels * 0.16).rounded(.down)))
+                        var total = 0.0
+                        var count = 0
+                        for y in max(0, Int(centerY) - radius)...min(pixelHeight - 1, Int(centerY) + radius) {
+                            for x in max(0, Int(centerX) - radius)...min(pixelWidth - 1, Int(centerX) + radius) {
+                                let offset = (y * pixelWidth + x) * 4
+                                total += 0.299 * Double(pixels[offset]) +
+                                    0.587 * Double(pixels[offset + 1]) +
+                                    0.114 * Double(pixels[offset + 2])
+                                count += 1
+                            }
+                        }
+                        luminance[row * dimensions.width + column] = total / Double(count)
+                    }
+                }
+
+                let bits = thresholdedValues(luminance).map { $0 ? "1" : "0" }.joined()
+                let sampled = BinaryCodeMatrix(bits: bits, width: dimensions.width, height: dimensions.height)
+                let threshold = otsuThreshold(luminance)
+                let dark = luminance.filter { $0 <= threshold }
+                let light = luminance.filter { $0 > threshold }
+                let contrast = dark.isEmpty || light.isEmpty ? 0 :
+                    light.reduce(0, +) / Double(light.count) - dark.reduce(0, +) / Double(dark.count)
+
+                for oriented in matrixOrientations(sampled) {
+                    guard oriented.width == reference.width, oriented.height == reference.height else { continue }
+                    let matches = zip(oriented.bits.utf8, reference.bits.utf8).reduce(into: 0) { count, pair in
+                        if pair.0 == pair.1 { count += 1 }
+                    }
+                    let score = Double(matches) / Double(reference.bits.count) * 1_000 + contrast
+                    if best == nil || score > best!.score { best = (oriented, score) }
+                }
+            }
+        }
+
+        guard let best, best.score >= 950 else { return nil }
+        return best.matrix
+    }
+
+    private static func matrixOrientations(_ matrix: BinaryCodeMatrix) -> [BinaryCodeMatrix] {
+        guard matrix.isValid else { return [matrix] }
+        var orientations = [matrix]
+        for _ in 1..<4 {
+            guard let previous = orientations.last else { break }
+            let width = previous.width
+            let height = previous.height
+            let rotatedWidth = height
+            let rotatedHeight = width
+            let source = Array(previous.bits.utf8)
+            var bits = Array(repeating: UInt8(48), count: rotatedWidth * rotatedHeight)
+            for row in 0..<height {
+                for column in 0..<width {
+                    let targetRow = column
+                    let targetColumn = height - 1 - row
+                    bits[targetRow * rotatedWidth + targetColumn] = source[row * width + column]
+                }
+            }
+            orientations.append(BinaryCodeMatrix(
+                bits: String(decoding: bits, as: UTF8.self),
+                width: rotatedWidth,
+                height: rotatedHeight
+            ))
+        }
+        return orientations
     }
 
     /// Samples one value per real QR module.  A QR descriptor tells us the

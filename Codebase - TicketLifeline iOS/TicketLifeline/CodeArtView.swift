@@ -25,36 +25,25 @@ private struct QRModuleMatrix {
            sourceWidth == sourceHeight,
            sourceWidth > 0,
            encoded.count == sourceWidth * sourceHeight {
-            side = sourceWidth
-            values = encoded.map { $0 == "1" }
+            let sourceSide = sourceWidth
+            let source = encoded.map { $0 == "1" }
+            let displaySide = min(sourceSide, 41)
+            side = displaySide
+            values = (0..<(displaySide * displaySide)).map { index in
+                let row = index / displaySide
+                let column = index % displaySide
+                return source[(row * sourceSide / displaySide) * sourceSide + (column * sourceSide / displaySide)]
+            }
         } else {
-            side = 29
-            values = Self.fallback(payload: code.payload, side: side)
+            // Do not create a plausible-looking but unrelated symbol when a
+            // legacy record has no captured matrix.
+            side = 1
+            values = [false]
         }
     }
 
     func isDark(row: Int, column: Int) -> Bool { values[row * side + column] }
 
-    private static func fallback(payload: String, side: Int) -> [Bool] {
-        let seed = payload.utf8.reduce(UInt64(0)) { ($0 &* 31) &+ UInt64($1) }
-        var values = Array(repeating: false, count: side * side)
-        for row in 0..<side {
-            for column in 0..<side {
-                let value = UInt64((row + 1) * 7_919 ^ (column + 1) * 10_007) &+ seed
-                values[row * side + column] = value % 7 < 3
-            }
-        }
-        for origin in [(0, 0), (side - 7, 0), (0, side - 7)] {
-            for row in 0..<7 {
-                for column in 0..<7 {
-                    let edge = row == 0 || row == 6 || column == 0 || column == 6
-                    let center = (2...4).contains(row) && (2...4).contains(column)
-                    values[(origin.1 + row) * side + origin.0 + column] = edge || center
-                }
-            }
-        }
-        return values
-    }
 }
 
 private struct CherryBlossomTreeCanvas: View {

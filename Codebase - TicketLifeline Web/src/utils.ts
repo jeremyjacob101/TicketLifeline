@@ -10,11 +10,14 @@ function cleanUrlCandidate(value: string) {
 }
 
 export function normalizeLaunchUrl(value: string) {
+  const rawTrimmed = value.trim();
   const trimmed = cleanUrlCandidate(value);
   if (!trimmed) return "";
 
-  const candidate = /^https?:\/\//i.test(trimmed) && !/\s/u.test(trimmed)
-    ? trimmed
+  const candidate = /^https?:\/\//i.test(rawTrimmed) && !/\s/u.test(rawTrimmed)
+    ? rawTrimmed
+    : /^https?:\/\//i.test(trimmed) && !/\s/u.test(trimmed)
+      ? trimmed
     : bareWebUrlPattern.test(trimmed)
       ? `https://${trimmed}`
       : "";
@@ -22,7 +25,7 @@ export function normalizeLaunchUrl(value: string) {
 
   try {
     const url = new URL(candidate);
-    return url.protocol === "http:" || url.protocol === "https:" ? url.toString() : "";
+    return url.protocol === "http:" || url.protocol === "https:" ? candidate : "";
   } catch {
     return "";
   }

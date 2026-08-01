@@ -39,7 +39,9 @@ function normalizeLaunchUrl(value: string | undefined) {
     if (url.protocol !== "http:" && url.protocol !== "https:") {
       throw new Error("Scan URLs must start with http:// or https://.");
     }
-    return url.toString();
+    // Validate the URL without rewriting the exact source spelling. The
+    // encoded payload remains the authoritative scanned value.
+    return trimmed;
   } catch {
     throw new Error("Scan URL must be a valid http:// or https:// URL.");
   }

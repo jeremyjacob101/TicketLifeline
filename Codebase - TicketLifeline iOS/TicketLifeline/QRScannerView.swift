@@ -93,6 +93,15 @@ struct StableScanCandidate: Equatable {
     let payload: String
     let format: String
     let center: CGPoint
+    let payloadEncoding: String
+
+    init(id: UUID, payload: String, format: String, center: CGPoint, payloadEncoding: String = "utf8") {
+        self.id = id
+        self.payload = payload
+        self.format = format
+        self.center = center
+        self.payloadEncoding = payloadEncoding
+    }
 }
 
 struct StableScanTracker {
@@ -121,6 +130,7 @@ struct StableScanTracker {
               current.id == next.id,
               current.payload == next.payload,
               current.format == next.format,
+              current.payloadEncoding == next.payloadEncoding,
               hypot(anchorCenter.x - next.center.x, anchorCenter.y - next.center.y) <= movementTolerance else {
             candidate = next
             anchorCenter = next.center
@@ -280,7 +290,8 @@ final class ScannerController: UIViewController, DataScannerViewControllerDelega
             id: selected.0.id,
             payload: payload,
             format: CodeSymbolCodec.normalizedFormat(for: observation.symbology),
-            center: selected.1
+            center: selected.1,
+            payloadEncoding: CodeSymbolCodec.payloadIdentity(for: observation)?.encoding ?? "utf8"
         )
         if tracker.observe(stable, at: CACurrentMediaTime()) {
             isFinalizing = true
@@ -298,15 +309,18 @@ final class ScannerController: UIViewController, DataScannerViewControllerDelega
     private func finalize(_ barcode: RecognizedItem.Barcode, using scanner: DataScannerViewController) async {
         do {
             let photo = try await scanner.capturePhoto()
-            guard let data = photo.jpegData(compressionQuality: 0.96) else { throw CodeImportError.invalidImage }
+            // Keep the captured pixels lossless. Re-encoding as JPEG can blur
+            // narrow modules and alter the source before sampling.
+            guard let data = photo.pngData() else { throw CodeImportError.invalidImage }
             let codes = try await CodeImageDecoder.detect(in: data)
             let expectedFormat = CodeSymbolCodec.normalizedFormat(for: barcode.observation.symbology)
-            let expectedPayload = stablePayload(for: barcode)
-            let expectedEncoding = barcode.payloadStringValue?.isEmpty == false ? "utf8" : "base64"
+            guard let expectedIdentity = CodeSymbolCodec.payloadIdentity(for: barcode.observation) else {
+                throw CodeImportError.verificationFailed
+            }
             guard let code = codes.first(where: {
                 $0.format == expectedFormat &&
-                    $0.payload == expectedPayload &&
-                    $0.payloadEncoding == expectedEncoding
+                    $0.payload == expectedIdentity.value &&
+                    $0.payloadEncoding == expectedIdentity.encoding
             }) else {
                 throw CodeImportError.verificationFailed
             }
@@ -326,9 +340,7 @@ final class ScannerController: UIViewController, DataScannerViewControllerDelega
     }
 
     private func stablePayload(for barcode: RecognizedItem.Barcode) -> String? {
-        if let value = barcode.payloadStringValue, !value.isEmpty { return value }
-        guard let data = barcode.observation.payloadData, !data.isEmpty else { return nil }
-        return data.base64EncodedString()
+        CodeSymbolCodec.payloadIdentity(for: barcode.observation)?.value
     }
 
     private func showCameraError() {

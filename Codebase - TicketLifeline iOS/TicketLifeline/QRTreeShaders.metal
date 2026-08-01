@@ -161,12 +161,13 @@ fragment float4 qrBlockFragment(RasterOut in [[stage_in]], constant Uniforms &un
     float variation = randomValue(seed);
     float3 sceneColor = webPalette(type, normal, variation);
 
-    // The flat endpoint is the scannable code, not a color approximation:
-    // light ground modules stay white and every stored dark module becomes
-    // black. The tree palette is only used while the user is in art mode.
-    float flatness = smoothstep(0.70, 0.995, uniforms.progress);
-    float3 exactFlatColor = type == 0 ? float3(1.0) : float3(0.0);
-    sceneColor = mix(sceneColor, exactFlatColor, flatness);
+    // At the top-down end, match the web canvas's scanner-safe flat QR
+    // pixels. Blossom towers resolve to the dark-pink flat palette instead
+    // of staying #ffd2dc on their top faces.
+    if (type == 1) {
+        float flatness = smoothstep(0.65, 0.98, uniforms.progress);
+        sceneColor = mix(sceneColor, webPalette(4, normal, variation), flatness);
+    }
     return float4(sceneColor, 1);
 }
 
