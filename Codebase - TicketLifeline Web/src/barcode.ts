@@ -304,79 +304,6 @@ function qrOrientations(matrix: string, size: number) {
   return orientations;
 }
 
-function scoreMatrix(expected: string, sampled: string, confidence: number) {
-  if (expected.length !== sampled.length || !expected.length) return 0;
-  let matches = 0;
-  for (let index = 0; index < expected.length; index++) {
-    if (expected[index] === sampled[index]) matches++;
-  }
-  // Contrast helps break ties, but must not turn a correctly thresholded
-  // low-contrast code into a false rejection.
-  return (matches / expected.length) * (0.9 + confidence * 0.1);
-}
-
-function createQrCandidates(payload: string, targetSize?: number) {
-  const levels = ["L", "M", "Q", "H"] as const;
-  const candidates = new Map<string, MatrixMatch>();
-
-  for (const errorCorrectionLevel of levels) {
-    let baseVersion: number;
-    try {
-      baseVersion = QRCode.create(payload, { errorCorrectionLevel }).version;
-    } catch {
-      continue;
-    }
-
-    // A sender may deliberately choose any larger QR version. Searching only
-    // nearby versions silently changes valid high-version physical codes.
-    for (let version = baseVersion; version <= 40; version++) {
-      if (targetSize && 17 + version * 4 !== targetSize) continue;
-      for (const maskPattern of [0, 1, 2, 3, 4, 5, 6, 7] as const) {
-        try {
-          const qr = QRCode.create(payload, { errorCorrectionLevel, maskPattern, version });
-          const matrix = matrixToString(qr.modules.data);
-          candidates.set(`${qr.modules.size}:${matrix}`, {
-            matrix,
-            size: qr.modules.size,
-            score: 0,
-          });
-        } catch {
-          // The payload may not fit this version/correction combination.
-        }
-      }
-    }
-  }
-
-  return Array.from(candidates.values());
-}
-
-function findGeneratedQrMatrix(
-  source: DetectionSource,
-  result: BarcodeDetectionResult,
-  payload: string,
-  targetSize?: number,
-) {
-  const imageData = sourceToImageData(source);
-  const sampledBySize = new Map<string, { matrix: string; confidence: number }>();
-  let best: MatrixMatch | null = null;
-
-  for (const candidate of createQrCandidates(payload, targetSize)) {
-    for (let quiet = 0; quiet <= 8; quiet++) {
-      const key = `${candidate.size}:${quiet}`;
-      let sampled = sampledBySize.get(key);
-      if (!sampled) {
-        sampled = sampleDetectedQrMatrix(imageData, result, candidate.size, quiet);
-        sampledBySize.set(key, sampled);
-      }
-      for (const orientation of qrOrientations(sampled.matrix, candidate.size)) {
-        const score = scoreMatrix(candidate.matrix, orientation, sampled.confidence);
-        if (!best || score > best.score) best = { ...candidate, score };
-      }
-    }
-  }
-  return best;
-}
-
 function quadrilateralSideLength(result: BarcodeDetectionResult) {
   const corners = getOrderedQrCorners(result);
   const horizontal = Math.hypot(
@@ -413,11 +340,9 @@ function findMatchingQrMatrix(
         const structure = qrStructureScore(matrix, size);
         if (structure < 0.985) continue;
 
-        // Keep the score in the same 0...1 range used by the caller. A strong
-        // fixed-pattern match plus clear dark/light module centers is required;
-        // a payload round trip below is an additional guard, not a substitute
-        // for preserving the photographed matrix.
-        const score = structure * sampled.confidence;
+        // Structure identifies the grid; contrast is only a tie-breaker so a
+        // correctly thresholded low-contrast photo is not discarded.
+        const score = structure * (0.95 + sampled.confidence * 0.05);
         if (!best || score > best.score) {
           best = { matrix, size, score };
         }
@@ -631,22 +556,13 @@ export async function decodeBarcodeFromImage(file: File): Promise<{
   const format = result.format.toUpperCase();
   if (result.format === "qr_code") {
     const directMatch = findMatchingQrMatrix(source, result);
-    let generatedMatch = findGeneratedQrMatrix(source, result, result.rawValue, directMatch?.size);
-    if (!generatedMatch || generatedMatch.score < 0.9) {
-      generatedMatch = findGeneratedQrMatrix(source, result, result.rawValue);
-    }
-    const generatedMatchesPhoto = !!generatedMatch && generatedMatch.score >= 0.9;
-    const directRoundTrips = !generatedMatchesPhoto && !!directMatch && directMatch.score >= 0.72
+    const directRoundTrips = !!directMatch && directMatch.score >= 0.95
       ? await verifyQrMatrix(detector, directMatch, result.rawValue)
       : false;
-    const matrixMatch = generatedMatchesPhoto
-      ? generatedMatch
-      : directRoundTrips
-        ? directMatch
-        : null;
+    const matrixMatch = directRoundTrips ? directMatch : null;
     if (!matrixMatch) {
       const debugDetail = import.meta.env.DEV
-        ? ` [generated=${generatedMatch?.score.toFixed(3) ?? "none"}; sampled=${directMatch?.score.toFixed(3) ?? "none"}; roundTrip=${directRoundTrips}]`
+        ? ` [sampled=${directMatch?.score.toFixed(3) ?? "none"}; roundTrip=${directRoundTrips}]`
         : "";
       throw new Error(
         `The QR code value was read, but its physical module pattern could not be recovered. Try a clearer image or import it with the iPhone app.${debugDetail}`,

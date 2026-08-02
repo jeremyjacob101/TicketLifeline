@@ -121,6 +121,19 @@ private struct GPUUniforms {
     var padding = SIMD2<Float>(repeating: 0)
 }
 
+enum QRTreeMatrixCoordinates {
+    /// Matrix strings are conventional top-to-bottom row-major data. The
+    /// flat Metal plane projects increasing Z upward on screen, so source row
+    /// zero must be placed at the plane's largest row coordinate.
+    static func metalRow(forSourceRow row: Int, side: Int) -> Int {
+        side - 1 - row
+    }
+
+    static func metalRow(forSourceRow row: Float, side: Int) -> Float {
+        Float(side - 1) - row
+    }
+}
+
 struct QRTreeCanopyColumn {
     let baseModules: Float
     let heightModules: Float
@@ -320,7 +333,15 @@ private final class QRTreeMetalRenderer: NSObject, MTKViewDelegate {
         ) {
             blocks.append(
                 GPUBlock(
-                    position: SIMD4(column, row, widthModules, 0),
+                    position: SIMD4(
+                        column,
+                        QRTreeMatrixCoordinates.metalRow(
+                            forSourceRow: row,
+                            side: side
+                        ),
+                        widthModules,
+                        0
+                    ),
                     height: heightModules * blockSize,
                     baseY: baseModules * blockSize,
                     type: type

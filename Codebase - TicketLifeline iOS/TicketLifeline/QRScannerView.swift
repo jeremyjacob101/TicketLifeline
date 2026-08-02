@@ -307,9 +307,9 @@ final class ScannerController: UIViewController, DataScannerViewControllerDelega
 
     private func finalize(_ barcode: RecognizedItem.Barcode, using scanner: DataScannerViewController) async {
         // Data Scanner already gives us Vision's low-level descriptor for the
-        // tracked physical symbol. Build the exact matrix directly from that
-        // observation instead of requiring a second camera frame to detect and
-        // decode the same code again.
+        // tracked physical symbol. Build its exact top-down matrix directly
+        // from that observation instead of requiring a second camera frame to
+        // detect and decode the same code again.
         if let code = CodeSymbolCodec.detectedCode(from: barcode.observation, sourceImage: nil) {
             finish(with: code)
             return

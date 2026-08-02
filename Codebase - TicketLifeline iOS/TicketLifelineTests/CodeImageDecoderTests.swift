@@ -111,6 +111,27 @@ final class CodeImageDecoderTests: XCTestCase {
         XCTAssertEqual(trimmed.bits, "111101111")
     }
 
+    func testGeneratedQrMatrixUsesTopDownRowMajorOrientation() throws {
+        let code = try XCTUnwrap(CodeSymbolCodec.debugGeneratedCode(
+            payload: "http://www.sugat.com/?CategoryID=607&ArticleID=977",
+            format: "QR_CODE"
+        ))
+        let matrix = try XCTUnwrap(code.visualMatrix)
+        let side = try XCTUnwrap(code.visualWidth)
+        XCTAssertEqual(side, code.visualHeight)
+
+        assertQrFinder(in: matrix, side: side, row: 0, column: 0)
+        assertQrFinder(in: matrix, side: side, row: 0, column: side - 7)
+        assertQrFinder(in: matrix, side: side, row: side - 7, column: 0)
+    }
+
+    func testQrTreeFlatViewMapsCanonicalTopRowToScreenTop() {
+        let side = 29
+        XCTAssertEqual(QRTreeMatrixCoordinates.metalRow(forSourceRow: 0, side: side), side - 1)
+        XCTAssertEqual(QRTreeMatrixCoordinates.metalRow(forSourceRow: side / 2, side: side), side / 2)
+        XCTAssertEqual(QRTreeMatrixCoordinates.metalRow(forSourceRow: side - 1, side: side), 0)
+    }
+
     func testLegacyQRVisualSizePreservesAnyVerifiedSquareDimensions() {
         let standard = DetectedCode(
             payload: "standard",
@@ -527,6 +548,30 @@ final class CodeImageDecoderTests: XCTestCase {
                 y: floor((size - rendered.size.height) / 2)
             )
             rendered.draw(at: origin)
+        }
+    }
+
+    private func assertQrFinder(
+        in matrix: String,
+        side: Int,
+        row originRow: Int,
+        column originColumn: Int,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) {
+        let bits = Array(matrix)
+        for row in 0..<7 {
+            for column in 0..<7 {
+                let expected = row == 0 || row == 6 || column == 0 || column == 6 ||
+                    (2...4).contains(row) && (2...4).contains(column)
+                XCTAssertEqual(
+                    bits[(originRow + row) * side + originColumn + column] == "1",
+                    expected,
+                    "Invalid QR finder module at (\(originRow + row), \(originColumn + column))",
+                    file: file,
+                    line: line
+                )
+            }
         }
     }
 

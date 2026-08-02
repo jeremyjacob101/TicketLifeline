@@ -263,12 +263,11 @@ enum CodeSymbolCodec {
         let format = normalizedFormat(for: observation.symbology)
 
         // Vision's descriptor is the exact low-level description of the
-        // observed symbol. For QR it includes version, mask pattern, and error
-        // correction; the other descriptor families likewise retain their
-        // layout parameters. Core Image explicitly supports regenerating the
-        // observed barcode from this descriptor, so prefer it over fragile
-        // pixel-grid guessing. Linear formats without descriptors fall back to
-        // a perspective-corrected source sample.
+        // observed symbol. For QR it includes the corrected payload bytes,
+        // version, mask pattern, and error correction. Core Image can therefore
+        // reconstruct the observed module grid without changing its encoding.
+        // Linear formats without descriptors fall back to a perspective-
+        // corrected sample of the source image.
         let descriptor = observation.barcodeDescriptor
         let matrix = descriptor.flatMap(matrix(from:))
             ?? sourceImage.flatMap { sampledMatrix(from: $0, observation: observation) }
