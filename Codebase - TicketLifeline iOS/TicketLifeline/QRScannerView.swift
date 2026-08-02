@@ -23,7 +23,7 @@ struct ScanCodeView: View {
                         .frame(width: 240, height: 220)
                     Text(detectedCode.isBarcode ? "Barcode found" : "QR code found")
                         .font(.title2.bold())
-                    Text(detectedCode.payloadEncoding == "base64" ? "Binary payload" : detectedCode.payload)
+                    Text(detectedCode.displayedPayload)
                         .lineLimit(3)
                         .multilineTextAlignment(.center)
                         .foregroundStyle(.secondary)
@@ -265,17 +265,16 @@ final class ScannerController: UIViewController, DataScannerViewControllerDelega
 
     private func evaluate(_ items: [RecognizedItem]) {
         guard !isFinalizing else { return }
-        let candidates = items.compactMap { item -> (RecognizedItem.Barcode, CGPoint)? in
+        let candidates = items.compactMap { item -> (RecognizedItem.Barcode, CGPoint, String)? in
             guard case .barcode(let barcode) = item,
-                  let payload = stablePayload(for: barcode),
-                  !payload.isEmpty else { return nil }
+                  let payload = stablePayload(for: barcode) else { return nil }
             let points = [barcode.bounds.topLeft, barcode.bounds.topRight, barcode.bounds.bottomRight, barcode.bounds.bottomLeft]
             let center = CGPoint(
                 x: points.reduce(0) { $0 + $1.x } / 4,
                 y: points.reduce(0) { $0 + $1.y } / 4
             )
             guard targetRect.contains(center) else { return nil }
-            return (barcode, center)
+            return (barcode, center, payload)
         }
         let viewCenter = CGPoint(x: view.bounds.midX, y: view.bounds.midY)
         guard let selected = candidates.min(by: {
@@ -285,7 +284,7 @@ final class ScannerController: UIViewController, DataScannerViewControllerDelega
             return
         }
         let observation = selected.0.observation
-        let payload = stablePayload(for: selected.0) ?? ""
+        let payload = selected.2
         let stable = StableScanCandidate(
             id: selected.0.id,
             payload: payload,
@@ -307,10 +306,17 @@ final class ScannerController: UIViewController, DataScannerViewControllerDelega
     }
 
     private func finalize(_ barcode: RecognizedItem.Barcode, using scanner: DataScannerViewController) async {
+        // Data Scanner already gives us Vision's low-level descriptor for the
+        // tracked physical symbol. Build the exact matrix directly from that
+        // observation instead of requiring a second camera frame to detect and
+        // decode the same code again.
+        if let code = CodeSymbolCodec.detectedCode(from: barcode.observation, sourceImage: nil) {
+            finish(with: code)
+            return
+        }
+
         do {
             let photo = try await scanner.capturePhoto()
-            // Keep the captured pixels lossless. Re-encoding as JPEG can blur
-            // narrow modules and alter the source before sampling.
             guard let data = photo.pngData() else { throw CodeImportError.invalidImage }
             let codes = try await CodeImageDecoder.detect(in: data)
             let expectedFormat = CodeSymbolCodec.normalizedFormat(for: barcode.observation.symbology)

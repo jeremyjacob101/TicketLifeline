@@ -51,7 +51,7 @@ private struct CodeChoiceView: View {
                         VStack(alignment: .leading, spacing: 4) {
                             Text(code.format.replacingOccurrences(of: "_", with: " "))
                                 .font(.headline)
-                            Text(code.payload)
+                            Text(code.displayedPayload)
                                 .font(.footnote.monospaced())
                                 .foregroundStyle(.secondary)
                                 .lineLimit(2)
@@ -97,7 +97,7 @@ private struct CodeImportReviewView: View {
                     Text(code.format.replacingOccurrences(of: "_", with: " "))
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(.secondary)
-                    Text(code.payload)
+                    Text(code.displayedPayload)
                         .lineLimit(3)
                         .multilineTextAlignment(.center)
                         .foregroundStyle(.secondary)

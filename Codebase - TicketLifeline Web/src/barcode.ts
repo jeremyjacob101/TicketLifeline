@@ -83,7 +83,7 @@ async function detectAcrossOrientations(
   for (const source of sources) {
     const results = await detector.detect(source);
     const result = results[0];
-    if (result?.rawValue) {
+    if (result) {
       return { result, source };
     }
   }
@@ -304,6 +304,79 @@ function qrOrientations(matrix: string, size: number) {
   return orientations;
 }
 
+function scoreMatrix(expected: string, sampled: string, confidence: number) {
+  if (expected.length !== sampled.length || !expected.length) return 0;
+  let matches = 0;
+  for (let index = 0; index < expected.length; index++) {
+    if (expected[index] === sampled[index]) matches++;
+  }
+  // Contrast helps break ties, but must not turn a correctly thresholded
+  // low-contrast code into a false rejection.
+  return (matches / expected.length) * (0.9 + confidence * 0.1);
+}
+
+function createQrCandidates(payload: string, targetSize?: number) {
+  const levels = ["L", "M", "Q", "H"] as const;
+  const candidates = new Map<string, MatrixMatch>();
+
+  for (const errorCorrectionLevel of levels) {
+    let baseVersion: number;
+    try {
+      baseVersion = QRCode.create(payload, { errorCorrectionLevel }).version;
+    } catch {
+      continue;
+    }
+
+    // A sender may deliberately choose any larger QR version. Searching only
+    // nearby versions silently changes valid high-version physical codes.
+    for (let version = baseVersion; version <= 40; version++) {
+      if (targetSize && 17 + version * 4 !== targetSize) continue;
+      for (const maskPattern of [0, 1, 2, 3, 4, 5, 6, 7] as const) {
+        try {
+          const qr = QRCode.create(payload, { errorCorrectionLevel, maskPattern, version });
+          const matrix = matrixToString(qr.modules.data);
+          candidates.set(`${qr.modules.size}:${matrix}`, {
+            matrix,
+            size: qr.modules.size,
+            score: 0,
+          });
+        } catch {
+          // The payload may not fit this version/correction combination.
+        }
+      }
+    }
+  }
+
+  return Array.from(candidates.values());
+}
+
+function findGeneratedQrMatrix(
+  source: DetectionSource,
+  result: BarcodeDetectionResult,
+  payload: string,
+  targetSize?: number,
+) {
+  const imageData = sourceToImageData(source);
+  const sampledBySize = new Map<string, { matrix: string; confidence: number }>();
+  let best: MatrixMatch | null = null;
+
+  for (const candidate of createQrCandidates(payload, targetSize)) {
+    for (let quiet = 0; quiet <= 8; quiet++) {
+      const key = `${candidate.size}:${quiet}`;
+      let sampled = sampledBySize.get(key);
+      if (!sampled) {
+        sampled = sampleDetectedQrMatrix(imageData, result, candidate.size, quiet);
+        sampledBySize.set(key, sampled);
+      }
+      for (const orientation of qrOrientations(sampled.matrix, candidate.size)) {
+        const score = scoreMatrix(candidate.matrix, orientation, sampled.confidence);
+        if (!best || score > best.score) best = { ...candidate, score };
+      }
+    }
+  }
+  return best;
+}
+
 function quadrilateralSideLength(result: BarcodeDetectionResult) {
   const corners = getOrderedQrCorners(result);
   const horizontal = Math.hypot(
@@ -355,6 +428,97 @@ function findMatchingQrMatrix(
   return best;
 }
 
+function normalizeLinearBits(source: boolean[]) {
+  const firstDark = source.indexOf(true);
+  const lastDark = source.lastIndexOf(true);
+  if (firstDark < 0 || lastDark < firstDark) return null;
+
+  const cropped = source.slice(firstDark, lastDark + 1);
+  const runs: Array<{ dark: boolean; length: number }> = [];
+  for (let index = 0; index < cropped.length;) {
+    const dark = cropped[index];
+    const start = index;
+    while (index < cropped.length && cropped[index] === dark) index++;
+    runs.push({ dark, length: index - start });
+  }
+  if (!runs.length) return null;
+
+  let best: { module: number; error: number } | null = null;
+  for (const run of runs) {
+    // The supported 1-D families use one-to-four-module elements. Enumerating
+    // those ratios avoids mistaking individual source pixels for modules.
+    for (let units = 1; units <= 4; units++) {
+      const module = run.length / units;
+      if (module < 0.75) continue;
+      let error = 0;
+      let valid = true;
+      for (const candidateRun of runs) {
+        const candidateUnits = Math.round(candidateRun.length / module);
+        if (candidateUnits < 1 || candidateUnits > 4) {
+          valid = false;
+          break;
+        }
+        error += Math.abs(candidateRun.length / module - candidateUnits);
+      }
+      if (!valid) continue;
+      error /= runs.length;
+      if (!best || error < best.error - 0.0001 ||
+          (Math.abs(error - best.error) < 0.0001 && module > best.module)) {
+        best = { module, error };
+      }
+    }
+  }
+  if (!best || best.error > 0.35) return null;
+
+  let matrix = "";
+  for (const run of runs) {
+    const count = Math.max(1, Math.min(4, Math.round(run.length / best.module)));
+    matrix += (run.dark ? "1" : "0").repeat(count);
+  }
+  return matrix;
+}
+
+function sampleDetectedLinearMatrices(
+  source: DetectionSource,
+  result: BarcodeDetectionResult,
+) {
+  const imageData = sourceToImageData(source);
+  const corners = getOrderedQrCorners(result);
+  const topLength = Math.hypot(
+    corners.topRight.x - corners.topLeft.x,
+    corners.topRight.y - corners.topLeft.y,
+  );
+  const leftLength = Math.hypot(
+    corners.bottomLeft.x - corners.topLeft.x,
+    corners.bottomLeft.y - corners.topLeft.y,
+  );
+
+  const sampleAxis = (horizontal: boolean) => {
+    const sourceLength = horizontal ? topLength : leftLength;
+    const sampleCount = Math.max(128, Math.min(4096, Math.round(sourceLength * 2)));
+    const values: number[] = [];
+    for (let index = 0; index < sampleCount; index++) {
+      const along = (index + 0.5) / sampleCount;
+      let total = 0;
+      for (const across of [0.3, 0.4, 0.5, 0.6, 0.7]) {
+        const point = interpolateQuad(
+          corners,
+          horizontal ? along : across,
+          horizontal ? across : along,
+        );
+        total += readLuminance(imageData, point.x, point.y);
+      }
+      values.push(total / 5);
+    }
+    const threshold = otsuThreshold(values);
+    return normalizeLinearBits(values.map((value) => value <= threshold));
+  };
+
+  return Array.from(new Set(
+    [sampleAxis(true), sampleAxis(false)].filter((value): value is string => !!value),
+  ));
+}
+
 function renderQrMatrix(matrix: string, size: number) {
   const quiet = 4;
   const scale = 10;
@@ -386,12 +550,50 @@ async function verifyQrMatrix(
   return results.some((result) => result.format === "qr_code" && result.rawValue === payload);
 }
 
+function renderLinearMatrix(matrix: string) {
+  const quiet = 12;
+  const scale = 5;
+  const canvas = document.createElement("canvas");
+  canvas.width = (matrix.length + quiet * 2) * scale;
+  canvas.height = 220;
+  const context = canvas.getContext("2d");
+  if (!context) throw new Error("Could not verify the preserved barcode bars.");
+  context.imageSmoothingEnabled = false;
+  context.fillStyle = "#fff";
+  context.fillRect(0, 0, canvas.width, canvas.height);
+  context.fillStyle = "#000";
+  for (let column = 0; column < matrix.length; column++) {
+    if (matrix[column] === "1") {
+      context.fillRect((column + quiet) * scale, 20, scale, canvas.height - 40);
+    }
+  }
+  return canvas;
+}
+
+async function findVerifiedLinearMatrix(
+  detector: BarcodeDetectorInstance,
+  source: DetectionSource,
+  result: BarcodeDetectionResult,
+) {
+  for (const matrix of sampleDetectedLinearMatrices(source, result)) {
+    const results = await detector.detect(renderLinearMatrix(matrix));
+    if (results.some((candidate) =>
+      candidate.format === result.format && candidate.rawValue === result.rawValue
+    )) {
+      return matrix;
+    }
+  }
+  return null;
+}
+
 export async function decodeBarcodeFromImage(file: File): Promise<{
   rawValue: string;
   format: string;
   codeType: CodeType;
   visualMatrix: string;
   visualSize: number | undefined;
+  visualWidth: number;
+  visualHeight: number;
 }> {
   if (!("BarcodeDetector" in window)) {
     throw new Error("This browser cannot decode images yet. Paste the payload manually.");
@@ -426,37 +628,65 @@ export async function decodeBarcodeFromImage(file: File): Promise<{
   const imageFile = await normalizeImageFile(file);
   const image = await loadImage(imageFile);
   const { result, source } = await detectAcrossOrientations(detector, image);
-  if (!result?.rawValue) {
-    throw new Error("No QR or barcode was found. Try a clearer image or paste the value.");
+  const format = result.format.toUpperCase();
+  if (result.format === "qr_code") {
+    const directMatch = findMatchingQrMatrix(source, result);
+    let generatedMatch = findGeneratedQrMatrix(source, result, result.rawValue, directMatch?.size);
+    if (!generatedMatch || generatedMatch.score < 0.9) {
+      generatedMatch = findGeneratedQrMatrix(source, result, result.rawValue);
+    }
+    const generatedMatchesPhoto = !!generatedMatch && generatedMatch.score >= 0.9;
+    const directRoundTrips = !generatedMatchesPhoto && !!directMatch && directMatch.score >= 0.72
+      ? await verifyQrMatrix(detector, directMatch, result.rawValue)
+      : false;
+    const matrixMatch = generatedMatchesPhoto
+      ? generatedMatch
+      : directRoundTrips
+        ? directMatch
+        : null;
+    if (!matrixMatch) {
+      const debugDetail = import.meta.env.DEV
+        ? ` [generated=${generatedMatch?.score.toFixed(3) ?? "none"}; sampled=${directMatch?.score.toFixed(3) ?? "none"}; roundTrip=${directRoundTrips}]`
+        : "";
+      throw new Error(
+        `The QR code value was read, but its physical module pattern could not be recovered. Try a clearer image or import it with the iPhone app.${debugDetail}`,
+      );
+    }
+
+    return {
+      rawValue: result.rawValue,
+      format,
+      codeType: "qr",
+      visualMatrix: matrixMatch.matrix,
+      visualSize: matrixMatch.size,
+      visualWidth: matrixMatch.size,
+      visualHeight: matrixMatch.size,
+    };
   }
 
-  const format = result.format.toUpperCase();
-  const matrixMatch =
-    result.format === "qr_code"
-      ? findMatchingQrMatrix(source, result)
-      : null;
-
-  const matrixMatchesPhoto = !!matrixMatch && matrixMatch.score >= 0.72;
-  const matrixRoundTrips = matrixMatchesPhoto
-    ? await verifyQrMatrix(detector, matrixMatch, result.rawValue)
-    : false;
-  if (!matrixMatch || !matrixMatchesPhoto || !matrixRoundTrips) {
+  const linearFormats = new Set([
+    "code_128", "code_39", "code_93", "codabar", "ean_13", "ean_8", "itf", "upc_a", "upc_e",
+  ]);
+  const linearMatrix = linearFormats.has(result.format)
+    ? await findVerifiedLinearMatrix(detector, source, result)
+    : null;
+  if (!linearMatrix) {
     const debugDetail = import.meta.env.DEV
-      ? ` [match=${matrixMatch?.score.toFixed(3) ?? "none"}; roundTrip=${matrixRoundTrips}]`
+      ? ` [format=${result.format}]`
       : "";
     throw new Error(
-      result.format === "qr_code"
-        ? `The QR code was read, but its exact pattern could not be verified. Try a clearer image or import it with the iPhone app.${debugDetail}`
-        : `The barcode was read, but this browser cannot preserve its exact bars safely. Import it with the iPhone app instead.${debugDetail}`,
+      `The code value was read, but this browser could not recover its physical bars/modules exactly. Try a clearer image or import it with the iPhone app.${debugDetail}`,
     );
   }
 
   return {
     rawValue: result.rawValue,
     format,
-    codeType: result.format === "qr_code" ? "qr" : "barcode",
-    visualMatrix: matrixMatch.matrix,
-    visualSize: matrixMatch.size,
+    codeType: "barcode",
+    visualMatrix: linearMatrix,
+    visualSize: undefined,
+    visualWidth: linearMatrix.length,
+    visualHeight: 1,
   };
 }
 

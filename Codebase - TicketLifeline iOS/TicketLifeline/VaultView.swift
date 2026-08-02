@@ -343,7 +343,7 @@ struct CodeDetailView: View {
                 }
                 VStack(alignment: .leading, spacing: 8) {
                     Text("SCANNED VALUE").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
-                    Text(code.payloadEncoding == "base64" ? "Binary payload (Base64): \(code.payload)" : code.payload)
+                    Text(code.displayedPayload)
                         .textSelection(.enabled)
                         .font(.body.monospaced())
                 }

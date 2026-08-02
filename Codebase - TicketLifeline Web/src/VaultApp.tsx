@@ -234,8 +234,8 @@ export function VaultApp() {
         launchUrl: inferredLaunchUrl,
         visualMatrix: result.visualMatrix,
         visualSize: result.visualSize,
-        visualWidth: result.visualSize,
-        visualHeight: result.visualSize,
+        visualWidth: result.visualWidth,
+        visualHeight: result.visualHeight,
         title: current.title || file.name.replace(/\.[^.]+$/, ""),
       }));
       const scanMessage = inferredLaunchUrl ? " Found a website link without changing the encoded payload." : "";

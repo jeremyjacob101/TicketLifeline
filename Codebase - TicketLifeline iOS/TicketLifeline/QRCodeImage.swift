@@ -90,8 +90,16 @@ struct CodeSymbolView: View {
         isUnavailable = false
         let prepared = await Task.detached(priority: .userInitiated) { () -> DetectedCode? in
             let supplied = data.detectedCode
-            if supplied.visualMatrix != nil {
-                return !requiresVerification || CodeSymbolCodec.verifies(supplied) ? supplied : nil
+            if let bits = supplied.visualMatrix,
+               let width = supplied.visualWidth,
+               let height = supplied.visualHeight,
+               BinaryCodeMatrix(bits: bits, width: width, height: height).isValid {
+                // Imported matrices already came from Vision's observed
+                // descriptor (or a source-pixel fallback) and the backend
+                // validates their dimensions. Re-running Vision on every
+                // display caused valid saved codes to disappear whenever the
+                // second inference pass was unavailable or less confident.
+                return supplied
             }
             // A saved record without a captured matrix cannot be proven to be
             // the physical symbol the user supplied. Only ephemeral/manual

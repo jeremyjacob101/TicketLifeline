@@ -1,3 +1,4 @@
+import CoreImage
 import MetalKit
 import SwiftUI
 import UIKit
@@ -73,7 +74,8 @@ private struct BarcodePattern {
         self.init(
             encoded: code.visualMatrix,
             width: code.visualWidth ?? code.visualSize,
-            height: code.visualHeight ?? code.visualSize
+            height: code.visualHeight ?? code.visualSize,
+            payload: code.payload
         )
     }
 
@@ -81,12 +83,13 @@ private struct BarcodePattern {
         self.init(
             encoded: code.visualMatrix,
             width: code.visualWidth,
-            height: code.visualHeight
+            height: code.visualHeight,
+            payload: code.payload
         )
     }
 
-    private init(encoded: String?, width: Int?, height: Int?) {
-        let modules = Self.modules(encoded: encoded, width: width, height: height)
+    private init(encoded: String?, width: Int?, height: Int?, payload: String) {
+        let modules = Self.modules(encoded: encoded, width: width, height: height, payload: payload)
         moduleCount = max(modules.count, 1)
         var collected: [Run] = []
         var index = 0
@@ -107,32 +110,54 @@ private struct BarcodePattern {
             if isDark { darkBuildingIndex += 1 }
         }
 
-        // Keep an inert fallback for malformed legacy records. The app's code
-        // preview gates valid stored matrices before reaching this renderer.
+        // CIFilter always produces a Code 128 image for a valid string. Keep
+        // a tiny valid-looking fallback so an empty malformed input never
+        // leaves a blank Metal view.
         runs = collected.isEmpty
             ? [Run(start: 0, width: 1, isDark: false, palette: 0)]
             : collected
     }
 
-    private static func modules(encoded: String?, width: Int?, height: Int?) -> [Bool] {
-        guard let encoded,
-              let width,
-              let height,
-              width > 0,
-              height > 0,
-              encoded.count == width * height,
-              encoded.allSatisfy({ $0 == "0" || $0 == "1" }) else { return [] }
-        let source = Array(encoded.utf8)
-        if height == 1 {
-            return source.map { $0 == 49 }
+    private static func modules(encoded: String?, width: Int?, height: Int?, payload: String) -> [Bool] {
+        if let encoded,
+           let width,
+           let height,
+           width > 0,
+           height > 0,
+           encoded.count == width * height {
+            let source = Array(encoded.utf8)
+            if height == 1 {
+                return source.map { $0 == 49 }
+            }
+            return (0..<width).map { column in
+                var dark = 0
+                for row in 0..<height where source[row * width + column] == 49 { dark += 1 }
+                return dark * 2 >= height
+            }
         }
-        // Preserve the existing cityscape's column-based silhouette for
-        // rectangular symbols; the exact 2-D matrix remains in the scannable
-        // CodeSymbolView and in persistence.
+        let filter = CIFilter.code128BarcodeGenerator()
+        filter.message = Data(payload.utf8)
+        filter.quietSpace = 8
+        guard let output = filter.outputImage else { return [false] }
+
+        let bounds = output.extent.integral
+        let width = Int(bounds.width)
+        let height = Int(bounds.height)
+        guard width > 0, height > 0 else { return [false] }
+
+        var pixels = Array(repeating: UInt8(0), count: width * height * 4)
+        CIContext().render(
+            output,
+            toBitmap: &pixels,
+            rowBytes: width * 4,
+            bounds: bounds,
+            format: .RGBA8,
+            colorSpace: CGColorSpaceCreateDeviceRGB()
+        )
+        let row = height / 2
         return (0..<width).map { column in
-            var dark = 0
-            for row in 0..<height where source[row * width + column] == 49 { dark += 1 }
-            return dark * 2 >= height
+            let offset = (row * width + column) * 4
+            return pixels[offset] < 128
         }
     }
 }

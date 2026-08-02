@@ -4,6 +4,25 @@ import Foundation
 import ImageIO
 import Vision
 
+enum CodePayloadDisplay {
+    static func text(_ payload: String, encoding: String) -> String {
+        if encoding == "base64" {
+            return "Binary payload (Base64): \(payload)"
+        }
+        guard !payload.isEmpty else { return "Empty value" }
+
+        // Keep the saved value byte-for-byte unchanged, but make embedded
+        // control characters visible instead of rendering an apparently blank
+        // "Scanned value" field.
+        return payload.unicodeScalars.map { scalar in
+            if CharacterSet.controlCharacters.contains(scalar) {
+                return "\\u{\(String(scalar.value, radix: 16, uppercase: true))}"
+            }
+            return String(scalar)
+        }.joined()
+    }
+}
+
 struct DetectedCode: Identifiable, Hashable, Sendable {
     let payload: String
     let format: String
@@ -56,6 +75,7 @@ struct DetectedCode: Identifiable, Hashable, Sendable {
     }
 
     var inferredLaunchURL: String? { LaunchURLExtractor.extract(from: payload, encoding: payloadEncoding) }
+    var displayedPayload: String { CodePayloadDisplay.text(payload, encoding: payloadEncoding) }
 }
 
 enum LaunchURLExtractor {
@@ -242,48 +262,19 @@ enum CodeSymbolCodec {
         guard let identity = payloadIdentity(for: observation) else { return nil }
         let format = normalizedFormat(for: observation.symbology)
 
-        // A descriptor is excellent for decoding a value, but it is allowed to
-        // reconstruct a symbol.  That loses choices such as QR mask and error
-        // correction level, so it is not a visual copy of the scanned code.
-        // When we have the pixels, preserve those first for QR and 1-D codes.
+        // Vision's descriptor is the exact low-level description of the
+        // observed symbol. For QR it includes version, mask pattern, and error
+        // correction; the other descriptor families likewise retain their
+        // layout parameters. Core Image explicitly supports regenerating the
+        // observed barcode from this descriptor, so prefer it over fragile
+        // pixel-grid guessing. Linear formats without descriptors fall back to
+        // a perspective-corrected source sample.
         let descriptor = observation.barcodeDescriptor
-        let matrix: BinaryCodeMatrix?
-        if observation.symbology == .qr, let sourceImage {
-            // A QR payload is not a visual identity. The same bytes can be
-            // encoded with another version, mask, or correction level. Once
-            // pixels are available, never replace an unsuccessful sample with
-            // a newly generated descriptor symbol: that would save a valid
-            // QR for the right URL, but not the QR the user supplied.
-            guard let qrDescriptor = descriptor as? CIQRCodeDescriptor else { return nil }
-            matrix = sampledQRCode(
-                from: sourceImage,
-                observation: observation,
-                descriptor: qrDescriptor
-            )
-        } else if isLinear(observation.symbology), let sourceImage {
-            // A live/photo-backed code must come from the source pixels. The
-            // descriptor remains available for descriptor-only callers, but
-            // it must not silently replace an unreadable physical barcode.
-            matrix = sampledMatrix(from: sourceImage, observation: observation)
-        } else if let sourceImage,
-                  let descriptor,
-                  let reference = CodeSymbolCodec.matrix(from: descriptor) {
-            // Core Image descriptors expose the exact logical dimensions and
-            // format metadata for Aztec, Data Matrix, PDF417, and Micro QR.
-            // Use that only to size/orient a pixel sample; persist the bits
-            // recovered from the supplied image itself.
-            matrix = sampledGrid(
-                from: sourceImage,
-                observation: observation,
-                reference: reference
-            )
-        } else {
-            matrix = descriptor.flatMap(matrix(from:))
-                ?? sourceImage.flatMap { sampledMatrix(from: $0, observation: observation) }
-        }
+        let matrix = descriptor.flatMap(matrix(from:))
+            ?? sourceImage.flatMap { sampledMatrix(from: $0, observation: observation) }
         guard let matrix, matrix.isValid else { return nil }
 
-        let code = DetectedCode(
+        return DetectedCode(
             payload: identity.value,
             format: format,
             codeType: isQR(observation.symbology) ? "qr" : "barcode",
@@ -292,41 +283,6 @@ enum CodeSymbolCodec {
             visualWidth: matrix.width,
             visualHeight: matrix.height
         )
-        guard verifies(code, symbology: observation.symbology) else { return nil }
-        return code
-    }
-
-    /// Given an already-verified DetectedCode, try to replace its visual matrix
-    /// with one sampled at the exact module-grid resolution from the source
-    /// image. Returns nil if the precise sampling or verification fails, keeping
-    /// the original code intact.
-    static func upgradedQRCode(from code: DetectedCode, sourceImage: CGImage, descriptor: CIQRCodeDescriptor) -> DetectedCode? {
-        guard code.format == "QR_CODE" else { return nil }
-
-        let request = VNDetectBarcodesRequest()
-        request.symbologies = [.qr]
-        try? VNImageRequestHandler(cgImage: sourceImage, orientation: .up).perform([request])
-        guard let observation = (request.results ?? []).first(where: {
-            $0.payloadStringValue == code.payload
-        }) else { return nil }
-
-        guard let bestMatrix = sampledQRCode(
-            from: sourceImage,
-            observation: observation,
-            descriptor: descriptor
-        ) else { return nil }
-
-        let upgraded = DetectedCode(
-            payload: code.payload,
-            format: code.format,
-            codeType: code.codeType,
-            payloadEncoding: code.payloadEncoding,
-            visualMatrix: bestMatrix.bits,
-            visualWidth: bestMatrix.width,
-            visualHeight: bestMatrix.height
-        )
-        guard verifies(upgraded) else { return nil }
-        return upgraded
     }
 
     static func verifies(_ code: DetectedCode, symbology: VNBarcodeSymbology? = nil) -> Bool {
@@ -478,17 +434,30 @@ enum CodeSymbolCodec {
     }
 
     static func payloadIdentity(for observation: VNBarcodeObservation) -> (value: String, encoding: String)? {
-        if let data = observation.payloadData, !data.isEmpty {
-            // Prefer the scanner's original bytes. A non-UTF-8 code must be
-            // persisted as Base64 rather than losing or replacing bytes while
-            // converting it to a display string.
-            if let string = String(data: data, encoding: .utf8) {
+        payloadIdentity(
+            stringValue: observation.payloadStringValue,
+            data: observation.payloadData
+        )
+    }
+
+    static func payloadIdentity(stringValue: String?, data: Data?) -> (value: String, encoding: String)? {
+        // payloadStringValue is Vision's decoded value and is the value users
+        // expect scanners and point-of-sale systems to show. Prefer it when it
+        // exists; payloadData may contain control/codeword bytes that are valid
+        // UTF-8 but render as an empty-looking string for linear barcodes.
+        if let stringValue, !stringValue.isEmpty {
+            return (stringValue, "utf8")
+        }
+        if let data, !data.isEmpty {
+            if let string = String(data: data, encoding: .utf8), !string.isEmpty {
                 return (string, "utf8")
             }
             return (data.base64EncodedString(), "base64")
         }
-        if let string = observation.payloadStringValue, !string.isEmpty {
-            return (string, "utf8")
+        // An empty QR is still a real, scannable symbol. Preserve it instead
+        // of treating the decoded empty value as a missing observation.
+        if stringValue != nil {
+            return ("", "utf8")
         }
         return nil
     }
@@ -542,270 +511,6 @@ enum CodeSymbolCodec {
         correction.bottomRight = CGPoint(x: observation.bottomRight.x * width, y: observation.bottomRight.y * height)
         guard let corrected = correction.outputImage else { return nil }
         return sampledMatrix(from: corrected, linear: isLinear(observation.symbology))
-    }
-
-    /// Samples a non-QR 2-D symbol at the exact dimensions supplied by its
-    /// descriptor. The descriptor is used as a geometry/orientation reference;
-    /// the returned matrix is thresholded from the photographed pixels. If the
-    /// pixels cannot agree with the descriptor's fixed structure, reject the
-    /// import instead of saving a reconstructed symbol.
-    private static func sampledGrid(
-        from image: CGImage,
-        observation: VNBarcodeObservation,
-        reference: BinaryCodeMatrix
-    ) -> BinaryCodeMatrix? {
-        guard reference.isValid, reference.width > 1, reference.height > 1 else { return nil }
-
-        let source = CIImage(cgImage: image)
-        let width = CGFloat(image.width)
-        let height = CGFloat(image.height)
-        let correction = CIFilter.perspectiveCorrection()
-        correction.inputImage = source
-        correction.topLeft = CGPoint(x: observation.topLeft.x * width, y: observation.topLeft.y * height)
-        correction.topRight = CGPoint(x: observation.topRight.x * width, y: observation.topRight.y * height)
-        correction.bottomLeft = CGPoint(x: observation.bottomLeft.x * width, y: observation.bottomLeft.y * height)
-        correction.bottomRight = CGPoint(x: observation.bottomRight.x * width, y: observation.bottomRight.y * height)
-        guard let corrected = correction.outputImage else { return nil }
-
-        let extent = corrected.extent.integral
-        let pixelWidth = Int(extent.width)
-        let pixelHeight = Int(extent.height)
-        guard pixelWidth >= reference.width, pixelHeight >= reference.height,
-              pixelWidth <= 4_000, pixelHeight <= 4_000 else { return nil }
-
-        var pixels = Array(repeating: UInt8(255), count: pixelWidth * pixelHeight * 4)
-        CIContext(options: [.useSoftwareRenderer: true]).render(
-            corrected,
-            toBitmap: &pixels,
-            rowBytes: pixelWidth * 4,
-            bounds: extent,
-            format: .RGBA8,
-            colorSpace: CGColorSpaceCreateDeviceRGB()
-        )
-
-        var best: (matrix: BinaryCodeMatrix, score: Double)?
-        // Vision's descriptor dimensions describe the symbol in its canonical
-        // orientation. A rectangular symbol can arrive rotated in the source
-        // image, so sample both dimension orders and let the descriptor match
-        // choose the orientation. This keeps the stored matrix source-backed
-        // without reconstructing or transposing its content heuristically.
-        let sampleDimensions: [(width: Int, height: Int)] = reference.width == reference.height
-            ? [(reference.width, reference.height)]
-            : [(reference.width, reference.height), (reference.height, reference.width)]
-        for dimensions in sampleDimensions {
-            for quiet in 0...8 {
-                let sourceWidth = dimensions.width + quiet * 2
-                let sourceHeight = dimensions.height + quiet * 2
-                guard sourceWidth <= pixelWidth, sourceHeight <= pixelHeight else { continue }
-                let modulePixels = min(
-                    Double(pixelWidth) / Double(sourceWidth),
-                    Double(pixelHeight) / Double(sourceHeight)
-                )
-                guard modulePixels >= 1 else { continue }
-
-                var luminance = [Double](repeating: 255, count: dimensions.width * dimensions.height)
-                for row in 0..<dimensions.height {
-                    for column in 0..<dimensions.width {
-                        let centerX = (Double(quiet + column) + 0.5) / Double(sourceWidth) * Double(pixelWidth - 1)
-                        let centerY = (Double(quiet + row) + 0.5) / Double(sourceHeight) * Double(pixelHeight - 1)
-                        let radius = max(0, Int((modulePixels * 0.16).rounded(.down)))
-                        var total = 0.0
-                        var count = 0
-                        for y in max(0, Int(centerY) - radius)...min(pixelHeight - 1, Int(centerY) + radius) {
-                            for x in max(0, Int(centerX) - radius)...min(pixelWidth - 1, Int(centerX) + radius) {
-                                let offset = (y * pixelWidth + x) * 4
-                                total += 0.299 * Double(pixels[offset]) +
-                                    0.587 * Double(pixels[offset + 1]) +
-                                    0.114 * Double(pixels[offset + 2])
-                                count += 1
-                            }
-                        }
-                        luminance[row * dimensions.width + column] = total / Double(count)
-                    }
-                }
-
-                let bits = thresholdedValues(luminance).map { $0 ? "1" : "0" }.joined()
-                let sampled = BinaryCodeMatrix(bits: bits, width: dimensions.width, height: dimensions.height)
-                let threshold = otsuThreshold(luminance)
-                let dark = luminance.filter { $0 <= threshold }
-                let light = luminance.filter { $0 > threshold }
-                let contrast = dark.isEmpty || light.isEmpty ? 0 :
-                    light.reduce(0, +) / Double(light.count) - dark.reduce(0, +) / Double(dark.count)
-
-                for oriented in matrixOrientations(sampled) {
-                    guard oriented.width == reference.width, oriented.height == reference.height else { continue }
-                    let matches = zip(oriented.bits.utf8, reference.bits.utf8).reduce(into: 0) { count, pair in
-                        if pair.0 == pair.1 { count += 1 }
-                    }
-                    let score = Double(matches) / Double(reference.bits.count) * 1_000 + contrast
-                    if best == nil || score > best!.score { best = (oriented, score) }
-                }
-            }
-        }
-
-        guard let best, best.score >= 950 else { return nil }
-        return best.matrix
-    }
-
-    private static func matrixOrientations(_ matrix: BinaryCodeMatrix) -> [BinaryCodeMatrix] {
-        guard matrix.isValid else { return [matrix] }
-        var orientations = [matrix]
-        for _ in 1..<4 {
-            guard let previous = orientations.last else { break }
-            let width = previous.width
-            let height = previous.height
-            let rotatedWidth = height
-            let rotatedHeight = width
-            let source = Array(previous.bits.utf8)
-            var bits = Array(repeating: UInt8(48), count: rotatedWidth * rotatedHeight)
-            for row in 0..<height {
-                for column in 0..<width {
-                    let targetRow = column
-                    let targetColumn = height - 1 - row
-                    bits[targetRow * rotatedWidth + targetColumn] = source[row * width + column]
-                }
-            }
-            orientations.append(BinaryCodeMatrix(
-                bits: String(decoding: bits, as: UTF8.self),
-                width: rotatedWidth,
-                height: rotatedHeight
-            ))
-        }
-        return orientations
-    }
-
-    /// Samples one value per real QR module.  A QR descriptor tells us the
-    /// version (and therefore the grid size), while the photo supplies the
-    /// actual mask/error-correction pattern that must be retained visually.
-    private static func sampledQRCode(
-        from image: CGImage,
-        observation: VNBarcodeObservation,
-        descriptor: CIQRCodeDescriptor
-    ) -> BinaryCodeMatrix? {
-        let side = 21 + 4 * descriptor.symbolVersion
-        guard (21...177).contains(side) else { return nil }
-
-        let width = CGFloat(image.width)
-        let height = CGFloat(image.height)
-        let correction = CIFilter.perspectiveCorrection()
-        correction.inputImage = CIImage(cgImage: image)
-        correction.topLeft = CGPoint(x: observation.topLeft.x * width, y: observation.topLeft.y * height)
-        correction.topRight = CGPoint(x: observation.topRight.x * width, y: observation.topRight.y * height)
-        correction.bottomLeft = CGPoint(x: observation.bottomLeft.x * width, y: observation.bottomLeft.y * height)
-        correction.bottomRight = CGPoint(x: observation.bottomRight.x * width, y: observation.bottomRight.y * height)
-        guard let corrected = correction.outputImage else { return nil }
-
-        let extent = corrected.extent.integral
-        let pixelWidth = Int(extent.width)
-        let pixelHeight = Int(extent.height)
-        guard pixelWidth >= side, pixelHeight >= side,
-              pixelWidth <= 4_000, pixelHeight <= 4_000 else { return nil }
-
-        var pixels = Array(repeating: UInt8(255), count: pixelWidth * pixelHeight * 4)
-        CIContext(options: [.useSoftwareRenderer: true]).render(
-            corrected,
-            toBitmap: &pixels,
-            rowBytes: pixelWidth * 4,
-            bounds: extent,
-            format: .RGBA8,
-            colorSpace: CGColorSpaceCreateDeviceRGB()
-        )
-
-        var best: (matrix: BinaryCodeMatrix, score: Double)?
-        // Vision normally gives the symbol boundary (zero quiet modules), but
-        // screenshots/camera frames can include a partial quiet zone.  Trying
-        // the bounded range avoids guessing; QR finder/timing patterns choose
-        // the geometrically correct grid rather than mere image contrast.
-        for quiet in 0...8 {
-            let span = side + quiet * 2
-            guard span <= pixelWidth, span <= pixelHeight else { continue }
-            let modulePixels = min(Double(pixelWidth), Double(pixelHeight)) / Double(span)
-            guard modulePixels >= 1 else { continue }
-
-            var luminance = [Double](repeating: 255, count: side * side)
-            for row in 0..<side {
-                for column in 0..<side {
-                    let centerX = (Double(quiet + column) + 0.5) / Double(span) * Double(pixelWidth - 1)
-                    let centerY = (Double(quiet + row) + 0.5) / Double(span) * Double(pixelHeight - 1)
-                    // Averaging a small center patch rejects JPEG ringing but
-                    // never crosses into an adjacent module.
-                    let radius = max(0, Int((modulePixels * 0.16).rounded(.down)))
-                    var total = 0.0
-                    var count = 0
-                    for y in max(0, Int(centerY) - radius)...min(pixelHeight - 1, Int(centerY) + radius) {
-                        for x in max(0, Int(centerX) - radius)...min(pixelWidth - 1, Int(centerX) + radius) {
-                            let offset = (y * pixelWidth + x) * 4
-                            total += 0.299 * Double(pixels[offset]) + 0.587 * Double(pixels[offset + 1]) + 0.114 * Double(pixels[offset + 2])
-                            count += 1
-                        }
-                    }
-                    luminance[row * side + column] = total / Double(count)
-                }
-            }
-
-            let threshold = otsuThreshold(luminance)
-            let dark = luminance.filter { $0 <= threshold }
-            let light = luminance.filter { $0 > threshold }
-            let contrast = dark.isEmpty || light.isEmpty ? 0 :
-                light.reduce(0, +) / Double(light.count) - dark.reduce(0, +) / Double(dark.count)
-            let bits = thresholdedValues(luminance).map { $0 ? "1" : "0" }.joined()
-            let sampled = BinaryCodeMatrix(bits: bits, width: side, height: side)
-            for matrix in qrOrientations(sampled) {
-                let structure = qrStructureScore(matrix)
-                guard structure >= 0.97 else { continue }
-                let score = structure * 1_000 + contrast
-                if best == nil || score > best!.score { best = (matrix, score) }
-            }
-        }
-        return best?.matrix
-    }
-
-    private static func qrOrientations(_ matrix: BinaryCodeMatrix) -> [BinaryCodeMatrix] {
-        guard matrix.isValid, matrix.width == matrix.height else { return [matrix] }
-        var orientations = [matrix]
-        for _ in 1..<4 {
-            guard let previous = orientations.last else { break }
-            let side = previous.width
-            var bits = Array(repeating: UInt8(48), count: side * side)
-            let source = Array(previous.bits.utf8)
-            for row in 0..<side {
-                for column in 0..<side {
-                    bits[row * side + column] = source[(side - 1 - column) * side + row]
-                }
-            }
-            orientations.append(BinaryCodeMatrix(bits: String(decoding: bits, as: UTF8.self), width: side, height: side))
-        }
-        return orientations
-    }
-
-    /// The fixed QR finder and timing modules make a strong alignment check.
-    /// A result that only decodes is insufficient: error correction can decode
-    /// an incorrectly sampled grid to the same payload.
-    private static func qrStructureScore(_ matrix: BinaryCodeMatrix) -> Double {
-        guard matrix.isValid, matrix.width == matrix.height, matrix.width >= 21 else { return 0 }
-        let side = matrix.width
-        let cells = Array(matrix.bits.utf8)
-        func dark(_ row: Int, _ column: Int) -> Bool { cells[row * side + column] == 49 }
-        var expected = 0
-        var matching = 0
-        func check(_ row: Int, _ column: Int, _ value: Bool) {
-            expected += 1
-            if dark(row, column) == value { matching += 1 }
-        }
-        for origin in [(0, 0), (0, side - 7), (side - 7, 0)] {
-            for row in 0..<7 {
-                for column in 0..<7 {
-                    let value = row == 0 || row == 6 || column == 0 || column == 6 ||
-                        (2...4).contains(row) && (2...4).contains(column)
-                    check(origin.0 + row, origin.1 + column, value)
-                }
-            }
-        }
-        for index in 8..<(side - 8) {
-            check(6, index, index.isMultiple(of: 2))
-            check(index, 6, index.isMultiple(of: 2))
-        }
-        return expected == 0 ? 0 : Double(matching) / Double(expected)
     }
 
     private static func sampledMatrix(from image: CIImage, linear: Bool) -> BinaryCodeMatrix? {

@@ -296,6 +296,34 @@ final class CodeImageDecoderTests: XCTestCase {
         XCTAssertNil(LaunchURLExtractor.extract(from: "https://example.com", encoding: "base64"))
     }
 
+    func testPayloadIdentityPrefersVisionScannedValueOverControlBytes() throws {
+        let identity = try XCTUnwrap(CodeSymbolCodec.payloadIdentity(
+            stringValue: "0123456789012",
+            data: Data([0x00, 0x31, 0x32, 0x33])
+        ))
+        XCTAssertEqual(identity.value, "0123456789012")
+        XCTAssertEqual(identity.encoding, "utf8")
+    }
+
+    func testPayloadIdentityPreservesBinaryDataAsBase64() throws {
+        let bytes = Data([0xFF, 0x00, 0xFE, 0x80])
+        let identity = try XCTUnwrap(CodeSymbolCodec.payloadIdentity(stringValue: nil, data: bytes))
+        XCTAssertEqual(identity.value, bytes.base64EncodedString())
+        XCTAssertEqual(identity.encoding, "base64")
+    }
+
+    func testPayloadDisplayNeverLooksBlankForControlCharacters() {
+        XCTAssertEqual(CodePayloadDisplay.text("\u{0}\u{1}", encoding: "utf8"), "\\u{0}\\u{1}")
+        XCTAssertEqual(CodePayloadDisplay.text("\t\n\r", encoding: "utf8"), "\\u{9}\\u{A}\\u{D}")
+        XCTAssertEqual(CodePayloadDisplay.text("", encoding: "utf8"), "Empty value")
+    }
+
+    func testPayloadIdentityPreservesEmptyDecodedQRCodeValue() throws {
+        let identity = try XCTUnwrap(CodeSymbolCodec.payloadIdentity(stringValue: "", data: Data()))
+        XCTAssertEqual(identity.value, "")
+        XCTAssertEqual(identity.encoding, "utf8")
+    }
+
     func testStableScanRequiresTimeUpdatesIdentityAndPosition() {
         let id = UUID()
         var tracker = StableScanTracker(minimumDuration: 0.7, minimumUpdates: 4, movementTolerance: 20)

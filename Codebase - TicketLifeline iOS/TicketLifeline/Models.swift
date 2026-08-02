@@ -113,6 +113,7 @@ struct SavedCode: Identifiable, Hashable, Decodable {
     let createdAt: Date
 
     var isBarcode: Bool { codeType == "barcode" }
+    var displayedPayload: String { CodePayloadDisplay.text(payload, encoding: payloadEncoding) }
     var effectiveLaunchURL: String? {
         if let launchURL, let normalized = LaunchURLExtractor.extract(from: launchURL) { return normalized }
         return LaunchURLExtractor.extract(from: payload, encoding: payloadEncoding)

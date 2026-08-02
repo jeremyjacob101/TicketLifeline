@@ -1,3 +1,4 @@
+import CoreImage
 import MetalKit
 import SwiftUI
 
@@ -56,7 +57,8 @@ private struct QRTreeMatrix {
         self.init(
             encoded: code.visualMatrix,
             width: code.visualWidth ?? code.visualSize,
-            height: code.visualHeight ?? code.visualSize
+            height: code.visualHeight ?? code.visualSize,
+            payload: code.payload
         )
     }
 
@@ -64,11 +66,12 @@ private struct QRTreeMatrix {
         self.init(
             encoded: code.visualMatrix,
             width: code.visualWidth,
-            height: code.visualHeight
+            height: code.visualHeight,
+            payload: code.payload
         )
     }
 
-    private init(encoded: String?, width: Int?, height: Int?) {
+    private init(encoded: String?, width: Int?, height: Int?, payload: String) {
         if let encoded,
            let width,
            let height,
@@ -77,16 +80,27 @@ private struct QRTreeMatrix {
            width > 0 {
             side = width
             values = encoded.map { $0 == "1" }
+        } else if let generated = Self.generate(payload: payload) {
+            side = generated.side
+            values = generated.values
         } else {
-            // A missing matrix is not a license to invent a new symbol from
-            // the payload. Callers normally gate this view on a valid stored
-            // matrix; keep the defensive fallback visually inert.
-            side = 1
-            values = [false]
+            side = 21
+            values = Array(repeating: false, count: 21 * 21)
         }
     }
 
     func dark(_ row: Int, _ column: Int) -> Bool { values[row * side + column] }
+
+    private static func generate(payload: String) -> (side: Int, values: [Bool])? {
+        let filter = CIFilter.qrCodeGenerator()
+        filter.message = Data(payload.utf8)
+        filter.correctionLevel = "M"
+        guard let image = filter.outputImage else { return nil }
+        let side = Int(image.extent.width)
+        var pixels = Array(repeating: UInt8(0), count: side * side * 4)
+        CIContext().render(image, toBitmap: &pixels, rowBytes: side * 4, bounds: image.extent, format: .RGBA8, colorSpace: CGColorSpaceCreateDeviceRGB())
+        return (side, (0..<(side * side)).map { pixels[$0 * 4] < 128 })
+    }
 }
 
 private struct GPUBlock {

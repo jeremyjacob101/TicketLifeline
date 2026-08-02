@@ -32,8 +32,8 @@ function ImportPreview() {
     setResult(null);
     try {
       const decoded = await decodeBarcodeFromImage(file);
-      const size = decoded.visualSize;
-      if (!size) throw new Error("The browser returned no verified matrix dimensions.");
+      const width = decoded.visualWidth;
+      const height = decoded.visualHeight;
       setResult({
         _id: "debug-import",
         _creationTime: Date.now(),
@@ -43,13 +43,13 @@ function ImportPreview() {
         format: decoded.format,
         encodedValue: decoded.rawValue,
         visualMatrix: decoded.visualMatrix,
-        visualSize: size,
-        visualWidth: size,
-        visualHeight: size,
+        visualSize: decoded.visualSize,
+        visualWidth: width,
+        visualHeight: height,
         createdAt: Date.now(),
         updatedAt: Date.now(),
       } as unknown as Pass);
-      setStatus(`Verified ${decoded.format} with ${size}×${size} preserved modules.`);
+      setStatus(`Verified ${decoded.format} with ${width}×${height} preserved modules.`);
     } catch (error) {
       setStatus(error instanceof Error ? error.message : "Import verification failed.");
     }
